@@ -83,12 +83,12 @@ static bool get_title(xcb_window_t wid, char** title) {
   return true;
 }
 
-static bool get_content_bounds(xcb_window_t wid, struct ow_window_bounds* bounds) {
-  xcb_get_geometry_reply_t* geometry = xcb_get_geometry_reply(x_conn, xcb_get_geometry(x_conn, wid), NULL);
+static bool get_content_bounds_conn(xcb_connection_t* conn, xcb_window_t root_win, xcb_window_t wid, struct ow_window_bounds* bounds) {
+  xcb_get_geometry_reply_t* geometry = xcb_get_geometry_reply(conn, xcb_get_geometry(conn, wid), NULL);
   if (geometry == NULL) {
     return false;
   }
-  xcb_translate_coordinates_reply_t* translated = xcb_translate_coordinates_reply(x_conn, xcb_translate_coordinates(x_conn, wid, root, 0, 0), NULL);
+  xcb_translate_coordinates_reply_t* translated = xcb_translate_coordinates_reply(conn, xcb_translate_coordinates(conn, wid, root_win, 0, 0), NULL);
   if (translated == NULL) {
     free(geometry);
     return false;
@@ -101,6 +101,164 @@ static bool get_content_bounds(xcb_window_t wid, struct ow_window_bounds* bounds
   free(translated);
   free(geometry);
   return true;
+}
+
+static bool get_content_bounds(xcb_window_t wid, struct ow_window_bounds* bounds) {
+  return get_content_bounds_conn(x_conn, root, wid, bounds);
+}
+
+/** Whether a title property reply holds a non-empty title. */
+static bool has_title(xcb_get_property_reply_t* reply) {
+  return reply != NULL && reply->format == 8 && reply->value_len + reply->bytes_after > 0;
+}
+
+/** Whether a title property reply is exactly `title`. The property may have
+ *  been fetched only up to `length` bytes, so a longer title is told apart by
+ *  the bytes left after the fetched part. */
+static bool title_equals(xcb_get_property_reply_t* reply, const char* title, size_t length) {
+  return reply->bytes_after == 0 &&
+         (size_t)xcb_get_property_value_length(reply) == length &&
+         memcmp(xcb_get_property_value(reply), title, length) == 0;
+}
+
+struct window_lookup {
+  xcb_window_t wid;
+  xcb_get_window_attributes_cookie_t attributes;
+  xcb_get_property_cookie_t net_wm_name;
+  xcb_get_property_cookie_t wm_name;
+  bool matches;
+};
+
+/** Searches the window tree for a viewable window titled `title`, one tree
+ *  level at a time. All requests for a level are sent before any of their
+ *  replies is read, so a lookup takes a few round trips per level rather than
+ *  several per window, and titles are fetched only far enough to compare.
+ *  Subtrees that are not viewable are skipped, since no window in them is
+ *  viewable either. Within a level, matches are tried from the top of the
+ *  stacking order, and one whose geometry cannot be read is passed over. */
+static bool find_viewable_window(xcb_connection_t* conn, xcb_window_t root_win,
+                                 xcb_atom_t net_wm_name, xcb_atom_t utf8_string,
+                                 const char* title, struct ow_window_bounds* out) {
+  size_t length = strlen(title);
+  uint32_t long_length = (uint32_t)((length + 3) / 4);
+  xcb_window_t* parents = malloc(sizeof(xcb_window_t));
+  if (parents == NULL) {
+    return false;
+  }
+  parents[0] = root_win;
+  size_t parent_count = 1;
+  bool found = false;
+  bool failed = false;
+
+  while (parent_count > 0 && !found && !failed) {
+    xcb_query_tree_cookie_t* trees = malloc(parent_count * sizeof(xcb_query_tree_cookie_t));
+    if (trees == NULL) {
+      break;
+    }
+    for (size_t i = 0; i < parent_count; ++i) {
+      trees[i] = xcb_query_tree(conn, parents[i]);
+    }
+
+    struct window_lookup* windows = NULL;
+    size_t window_count = 0;
+    for (size_t i = 0; i < parent_count && !failed; ++i) {
+      xcb_query_tree_reply_t* tree = xcb_query_tree_reply(conn, trees[i], NULL);
+      if (tree == NULL) {
+        continue;
+      }
+      xcb_window_t* children = xcb_query_tree_children(tree);
+      int child_count = xcb_query_tree_children_length(tree);
+      if (child_count <= 0) {
+        free(tree);
+        continue;
+      }
+      struct window_lookup* grown = realloc(windows, (window_count + child_count) * sizeof(struct window_lookup));
+      if (grown == NULL) {
+        failed = true;
+      } else {
+        windows = grown;
+        for (int j = 0; j < child_count; ++j) {
+          xcb_window_t wid = children[j];
+          windows[window_count++] = (struct window_lookup){
+            .wid = wid,
+            .attributes = xcb_get_window_attributes(conn, wid),
+            .net_wm_name = xcb_get_property(conn, 0, wid, net_wm_name, utf8_string, 0, long_length),
+            .wm_name = xcb_get_property(conn, 0, wid, XCB_ATOM_WM_NAME, XCB_ATOM_STRING, 0, long_length),
+            .matches = false
+          };
+        }
+      }
+      free(tree);
+    }
+    free(trees);
+    free(parents);
+    parents = NULL;
+    parent_count = 0;
+
+    if (!failed && window_count > 0) {
+      parents = malloc(window_count * sizeof(xcb_window_t));
+      failed = parents == NULL;
+    }
+    // Replies left unread when this fails are dropped with the connection.
+    for (size_t k = 0; k < window_count && !failed; ++k) {
+      xcb_get_window_attributes_reply_t* attributes =
+        xcb_get_window_attributes_reply(conn, windows[k].attributes, NULL);
+      xcb_get_property_reply_t* net_name = xcb_get_property_reply(conn, windows[k].net_wm_name, NULL);
+      xcb_get_property_reply_t* wm_name = xcb_get_property_reply(conn, windows[k].wm_name, NULL);
+      if (attributes != NULL && attributes->map_state == XCB_MAP_STATE_VIEWABLE) {
+        parents[parent_count++] = windows[k].wid;
+        xcb_get_property_reply_t* name = has_title(net_name) ? net_name : wm_name;
+        windows[k].matches = has_title(name) && title_equals(name, title, length);
+      }
+      free(attributes);
+      free(net_name);
+      free(wm_name);
+    }
+
+    for (size_t k = window_count; k-- > 0 && !found && !failed;) {
+      if (windows[k].matches) {
+        found = get_content_bounds_conn(conn, root_win, windows[k].wid, out);
+      }
+    }
+    free(windows);
+  }
+  free(parents);
+  return found;
+}
+
+/** Looks up a viewable window by title using a private X connection. The
+ *  tracker thread owns `x_conn`, so querying from the Node thread needs its
+ *  own connection. This is needed on Wayland compositors that do not maintain
+ *  X11's `_NET_ACTIVE_WINDOW`, where the event hook never sees an ATTACH. */
+bool ow_find_window_bounds(const char* title, struct ow_window_bounds* out) {
+  if (title == NULL || out == NULL || title[0] == '\0') {
+    return false;
+  }
+  xcb_connection_t* conn = xcb_connect(NULL, NULL);
+  if (conn == NULL || xcb_connection_has_error(conn)) {
+    if (conn != NULL) xcb_disconnect(conn);
+    return false;
+  }
+  xcb_screen_t* screen = xcb_setup_roots_iterator(xcb_get_setup(conn)).data;
+  if (screen == NULL) {
+    xcb_disconnect(conn);
+    return false;
+  }
+  xcb_intern_atom_cookie_t name_cookie = xcb_intern_atom(conn, 0, strlen("_NET_WM_NAME"), "_NET_WM_NAME");
+  xcb_intern_atom_cookie_t utf8_cookie = xcb_intern_atom(conn, 0, strlen("UTF8_STRING"), "UTF8_STRING");
+  xcb_intern_atom_reply_t* name = xcb_intern_atom_reply(conn, name_cookie, NULL);
+  xcb_intern_atom_reply_t* utf8 = xcb_intern_atom_reply(conn, utf8_cookie, NULL);
+  if (name == NULL || utf8 == NULL) {
+    free(name);
+    free(utf8);
+    xcb_disconnect(conn);
+    return false;
+  }
+  bool found = find_viewable_window(conn, screen->root, name->atom, utf8->atom, title, out);
+  free(name);
+  free(utf8);
+  xcb_disconnect(conn);
+  return found;
 }
 
 static bool is_fullscreen_window(xcb_window_t wid, bool* is_fullscreen) {
