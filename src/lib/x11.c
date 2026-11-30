@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <sys/eventfd.h>
 #include <unistd.h>
 #include <xcb/xcb.h>
 #include "overlay_window.h"
@@ -37,6 +38,11 @@ static uv_mutex_t target_mutex;
 // Closing the write end wakes the worker without freeing its XCB connection.
 // Created before the worker starts, so an immediate stop cannot be lost.
 static int stop_pipe[2] = {-1, -1};
+// Signaled by ow_set_target_titles so the worker checks the active window on
+// its own. Reading a reply on the worker's connection from another thread
+// would move pending events into XCB's queue, where the worker, waiting on the
+// socket, would not see them until unrelated traffic arrived.
+static int retarget_fd = -1;
 // Cleanup also runs when the addon was imported without starting its tracker.
 static bool hook_started = false;
 
@@ -328,6 +334,7 @@ static void hook_thread(void* _arg) {
 
   struct pollfd fds[] = {
     { .fd = stop_pipe[0], .events = POLLIN },
+    { .fd = retarget_fd, .events = POLLIN },
     { .fd = xcb_get_file_descriptor(x_conn), .events = POLLIN },
   };
   for (;;) {
@@ -335,6 +342,15 @@ static void hook_thread(void* _arg) {
     // cannot starve shutdown. Only this worker disconnects the connection.
     int stopped = poll(fds, 1, 0);
     if (stopped > 0 || (stopped < 0 && errno != EINTR)) break;
+    eventfd_t retargets;
+    if (eventfd_read(retarget_fd, &retargets) == 0) {
+      xcb_window_t active = get_active_window();
+      if (active != XCB_WINDOW_NONE) {
+        check_and_handle_window(active, &target_info);
+      }
+      xcb_flush(x_conn);
+      continue;
+    }
     xcb_generic_event_t* event = xcb_poll_for_event(x_conn);
     if (event) {
       event->response_type &= ~0x80;
@@ -344,7 +360,7 @@ static void hook_thread(void* _arg) {
       continue;
     }
     if (xcb_connection_has_error(x_conn)) break;
-    if (poll(fds, 2, -1) < 0 && errno != EINTR) break;
+    if (poll(fds, 3, -1) < 0 && errno != EINTR) break;
   }
   xcb_disconnect(x_conn);
   x_conn = NULL;
@@ -353,6 +369,14 @@ static void hook_thread(void* _arg) {
 void ow_start_hook(char** target_window_titles, size_t titles_count, void* overlay_window_id) {
   if (pipe2(stop_pipe, O_CLOEXEC) != 0) {
     fprintf(stderr, "[electron-overlay-window] shutdown pipe failed\n");
+    return;
+  }
+  retarget_fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+  if (retarget_fd < 0) {
+    fprintf(stderr, "[electron-overlay-window] retarget eventfd failed\n");
+    close(stop_pipe[0]);
+    close(stop_pipe[1]);
+    stop_pipe[0] = stop_pipe[1] = -1;
     return;
   }
   uv_mutex_init(&target_mutex);
@@ -367,6 +391,8 @@ void ow_start_hook(char** target_window_titles, size_t titles_count, void* overl
     close(stop_pipe[0]);
     close(stop_pipe[1]);
     stop_pipe[0] = stop_pipe[1] = -1;
+    close(retarget_fd);
+    retarget_fd = -1;
     uv_mutex_destroy(&target_mutex);
   }
 }
@@ -396,11 +422,8 @@ void ow_set_target_titles(char** titles, size_t count) {
 
   uv_mutex_unlock(&target_mutex);
 
-  if (x_conn) {
-    xcb_window_t active = get_active_window();
-    if (active != XCB_WINDOW_NONE) {
-      check_and_handle_window(active, &target_info);
-    }
+  if (hook_started) {
+    eventfd_write(retarget_fd, 1);
   }
 }
 
@@ -437,6 +460,8 @@ void ow_stop_hook(void) {
   uv_thread_join(&hook_tid);
   close(stop_pipe[0]);
   stop_pipe[0] = stop_pipe[1] = -1;
+  close(retarget_fd);
+  retarget_fd = -1;
   uv_mutex_destroy(&target_mutex);
 }
 

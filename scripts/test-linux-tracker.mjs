@@ -7,7 +7,7 @@ if (process.platform !== 'linux' || !process.env.DISPLAY) {
   throw new Error('Run on Linux with DISPLAY pointing to X11/XWayland or Xvfb.')
 }
 
-const temp = mkdtempSync(join(tmpdir(), 'overlay-shutdown-'))
+const temp = mkdtempSync(join(tmpdir(), 'overlay-tracker-'))
 function run(command, args, options = {}) {
   const result = spawnSync(command, args, { stdio: 'inherit', timeout: 30_000, ...options })
   if (result.error) throw result.error
@@ -15,12 +15,12 @@ function run(command, args, options = {}) {
 }
 
 try {
-  const binary = join(temp, 'shutdown-test')
+  const binary = join(temp, 'tracker-test')
   const source = 'src/lib'
   run('cc', [
     '-D_GNU_SOURCE', '-std=c11', '-g', '-fsanitize=address,undefined',
-    '-I', source, 'scripts/test-linux-shutdown.c', `${source}/x11.c`,
-    '-Wl,--wrap=xcb_connect', '-Wl,--wrap=xcb_disconnect', '-Wl,--wrap=xcb_poll_for_event',
+    '-I', source, 'scripts/test-linux-tracker.c', `${source}/x11.c`,
+    '-Wl,--wrap=xcb_connect', '-Wl,--wrap=xcb_disconnect', '-Wl,--wrap=xcb_poll_for_event', '-Wl,--wrap=poll',
     '-lxcb', '-luv', '-pthread', '-o', binary,
   ])
   run(binary, [])
