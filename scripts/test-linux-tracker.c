@@ -18,13 +18,19 @@ static atomic_bool flood_events;
 static atomic_int events_seen;
 static atomic_bool hold_worker_wait;
 static atomic_bool worker_held;
+static atomic_bool hold_worker_bounds;
+static atomic_bool worker_bounds_held;
 static atomic_int attaches;
+static atomic_int detaches;
 static atomic_int moveresizes;
+static _Atomic enum ow_event_type last_attachment;
 
 xcb_connection_t* __real_xcb_connect(const char*, int*);
 void __real_xcb_disconnect(xcb_connection_t*);
 xcb_generic_event_t* __real_xcb_poll_for_event(xcb_connection_t*);
 int __real_poll(struct pollfd*, nfds_t, int);
+xcb_get_geometry_reply_t* __real_xcb_get_geometry_reply(xcb_connection_t*, xcb_get_geometry_cookie_t,
+                                                        xcb_generic_error_t**);
 
 xcb_connection_t* __wrap_xcb_connect(const char* display, int* screen) {
   // Make stop happen before the worker has opened its connection.
@@ -59,8 +65,21 @@ int __wrap_poll(struct pollfd* fds, nfds_t count, int timeout) {
   return __real_poll(fds, count, timeout);
 }
 
+xcb_get_geometry_reply_t* __wrap_xcb_get_geometry_reply(xcb_connection_t* connection,
+                                                        xcb_get_geometry_cookie_t cookie,
+                                                        xcb_generic_error_t** error) {
+  // Hold the worker while it reads the bounds of a window it is attaching to.
+  if (atomic_load(&hold_worker_bounds)) {
+    atomic_store(&worker_bounds_held, true);
+    while (atomic_load(&hold_worker_bounds)) usleep(1000);
+  }
+  return __real_xcb_get_geometry_reply(connection, cookie, error);
+}
+
 void ow_emit_event(struct ow_event* event) {
+  if (event->type == OW_ATTACH || event->type == OW_DETACH) atomic_store(&last_attachment, event->type);
   if (event->type == OW_ATTACH) atomic_fetch_add(&attaches, 1);
+  if (event->type == OW_DETACH) atomic_fetch_add(&detaches, 1);
   if (event->type == OW_MOVERESIZE) atomic_fetch_add(&moveresizes, 1);
 }
 
@@ -88,21 +107,25 @@ static char** titles_of(const char* title) {
   return titles;
 }
 
+// Maps a window with the title and makes it the active one.
+static xcb_window_t activate_window(xcb_connection_t* desktop, const char* title) {
+  xcb_screen_t* screen = xcb_setup_roots_iterator(xcb_get_setup(desktop)).data;
+  xcb_window_t window = xcb_generate_id(desktop);
+  xcb_create_window(desktop, XCB_COPY_FROM_PARENT, window, screen->root, 0, 0, 640, 480, 0,
+                    XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, 0, NULL);
+  xcb_change_property(desktop, XCB_PROP_MODE_REPLACE, window, intern(desktop, "_NET_WM_NAME"),
+                      intern(desktop, "UTF8_STRING"), 8, strlen(title), title);
+  xcb_map_window(desktop, window);
+  xcb_change_property(desktop, XCB_PROP_MODE_REPLACE, screen->root, intern(desktop, "_NET_ACTIVE_WINDOW"),
+                      XCB_ATOM_WINDOW, 32, 1, &window);
+  sync_x(desktop);
+  return window;
+}
+
 // Retargeting while X events are pending must not leave them queued in XCB
 // where the waiting worker cannot see them.
-static void check_retarget_keeps_events(void) {
-  xcb_connection_t* desktop = __real_xcb_connect(NULL, NULL);
-  assert(!xcb_connection_has_error(desktop));
-  xcb_screen_t* screen = xcb_setup_roots_iterator(xcb_get_setup(desktop)).data;
-  xcb_window_t game = xcb_generate_id(desktop);
-  xcb_create_window(desktop, XCB_COPY_FROM_PARENT, game, screen->root, 0, 0, 640, 480, 0,
-                    XCB_WINDOW_CLASS_INPUT_OUTPUT, screen->root_visual, 0, NULL);
-  xcb_change_property(desktop, XCB_PROP_MODE_REPLACE, game, intern(desktop, "_NET_WM_NAME"),
-                      intern(desktop, "UTF8_STRING"), 8, strlen("Game"), "Game");
-  xcb_map_window(desktop, game);
-  xcb_change_property(desktop, XCB_PROP_MODE_REPLACE, screen->root, intern(desktop, "_NET_ACTIVE_WINDOW"),
-                      XCB_ATOM_WINDOW, 32, 1, &game);
-  sync_x(desktop);
+static void check_retarget_keeps_events(xcb_connection_t* desktop) {
+  xcb_window_t game = activate_window(desktop, "Game");
 
   ow_start_hook(titles_of("Game"), 1, NULL);
   assert(wait_for(&attaches, 1));
@@ -121,8 +144,24 @@ static void check_retarget_keeps_events(void) {
 
   bool resized = wait_for(&moveresizes, 1);
   ow_stop_hook();
-  __real_xcb_disconnect(desktop);
   assert(resized && "the resize was never handled");
+}
+
+// Clearing the target while the worker is attaching to it must leave the
+// target detached.
+static void check_clear_during_attach(xcb_connection_t* desktop) {
+  activate_window(desktop, "Cleared");
+  int detaches_before = atomic_load(&detaches);
+
+  atomic_store(&hold_worker_bounds, true);
+  ow_start_hook(titles_of("Cleared"), 1, NULL);
+  while (!atomic_load(&worker_bounds_held)) usleep(1000);
+  ow_clear_target();
+  atomic_store(&hold_worker_bounds, false);
+
+  wait_for(&detaches, detaches_before + 1);
+  ow_stop_hook();
+  assert(atomic_load(&last_attachment) == OW_DETACH && "the cleared window was attached");
 }
 
 int main(void) {
@@ -155,7 +194,12 @@ int main(void) {
   assert(atomic_load(&disconnects) == 102);
   atomic_store(&flood_events, false);
 
-  check_retarget_keeps_events();
-  puts("Native tracker passed: immediate stop, idle stop, repeated cleanup, busy queue, retarget.");
+  // Stays open between checks, since Xvfb resets when its last client leaves.
+  xcb_connection_t* desktop = __real_xcb_connect(NULL, NULL);
+  assert(!xcb_connection_has_error(desktop));
+  check_retarget_keeps_events(desktop);
+  check_clear_during_attach(desktop);
+  __real_xcb_disconnect(desktop);
+  puts("Native tracker passed: immediate stop, idle stop, repeated cleanup, busy queue, retarget, clear.");
   return 0;
 }

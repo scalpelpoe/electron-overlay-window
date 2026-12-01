@@ -34,14 +34,15 @@ struct ow_overlay_window
 };
 
 static xcb_window_t active_window = XCB_WINDOW_NONE;
+// Guards queued_titles.
 static uv_mutex_t target_mutex;
 // Closing the write end wakes the worker without freeing its XCB connection.
 // Created before the worker starts, so an immediate stop cannot be lost.
 static int stop_pipe[2] = {-1, -1};
-// Signaled by ow_set_target_titles so the worker checks the active window on
-// its own. Reading a reply on the worker's connection from another thread
-// would move pending events into XCB's queue, where the worker, waiting on the
-// socket, would not see them until unrelated traffic arrived.
+// Signaled when titles are queued, so the worker applies them and checks the
+// active window on its own. Reading a reply on the worker's connection from
+// another thread would move pending events into XCB's queue, where the worker,
+// waiting on the socket, would not see them until unrelated traffic arrived.
 static int retarget_fd = -1;
 // Cleanup also runs when the addon was imported without starting its tracker.
 static bool hook_started = false;
@@ -54,6 +55,15 @@ static struct ow_target_window target_info = {
   .is_destroyed = false,
   .is_fullscreen = false
 };
+
+// Title changes from the main thread wait here for the worker, so a running
+// worker is the only thread that touches target_info. Otherwise an attach in
+// progress could finish after the target was cleared.
+static struct {
+  bool pending;
+  char** titles;
+  size_t count;
+} queued_titles = { .pending = false, .titles = NULL, .count = 0 };
 
 static struct ow_overlay_window overlay_info = {
   .window_id = XCB_WINDOW_NONE
@@ -243,6 +253,47 @@ static void check_and_handle_window(xcb_window_t wid, struct ow_target_window* t
   }
 }
 
+static void free_titles(char** titles, size_t count) {
+  if (titles == NULL) return;
+  for (size_t i = 0; i < count; i++) {
+    free(titles[i]);
+  }
+  free(titles);
+}
+
+// Runs on the worker: detaches the current target, then looks for a new one.
+static void apply_queued_titles(void) {
+  uv_mutex_lock(&target_mutex);
+  bool pending = queued_titles.pending;
+  char** titles = queued_titles.titles;
+  size_t count = queued_titles.count;
+  queued_titles.pending = false;
+  queued_titles.titles = NULL;
+  queued_titles.count = 0;
+  uv_mutex_unlock(&target_mutex);
+  if (!pending) return;
+
+  if (target_info.window_id != XCB_WINDOW_NONE) {
+    uint32_t mask[] = { XCB_EVENT_MASK_NO_EVENT };
+    xcb_change_window_attributes(x_conn, target_info.window_id, XCB_CW_EVENT_MASK, mask);
+    target_info.window_id = XCB_WINDOW_NONE;
+    target_info.is_focused = false;
+    target_info.is_destroyed = false;
+
+    struct ow_event e = { .type = OW_DETACH };
+    ow_emit_event(&e);
+  }
+
+  free_titles(target_info.titles, target_info.titles_count);
+  target_info.titles = titles;
+  target_info.titles_count = count;
+
+  xcb_window_t active = get_active_window();
+  if (active != XCB_WINDOW_NONE) {
+    check_and_handle_window(active, &target_info);
+  }
+}
+
 static void hook_proc(xcb_generic_event_t* generic_event) {
   if (generic_event->response_type == XCB_DESTROY_NOTIFY) {
     xcb_destroy_notify_event_t* event = (xcb_destroy_notify_event_t*)generic_event;
@@ -344,10 +395,7 @@ static void hook_thread(void* _arg) {
     if (stopped > 0 || (stopped < 0 && errno != EINTR)) break;
     eventfd_t retargets;
     if (eventfd_read(retarget_fd, &retargets) == 0) {
-      xcb_window_t active = get_active_window();
-      if (active != XCB_WINDOW_NONE) {
-        check_and_handle_window(active, &target_info);
-      }
+      apply_queued_titles();
       xcb_flush(x_conn);
       continue;
     }
@@ -397,60 +445,30 @@ void ow_start_hook(char** target_window_titles, size_t titles_count, void* overl
   }
 }
 
-void ow_set_target_titles(char** titles, size_t count) {
+// Hands the titles to the worker, which takes ownership of them.
+static void queue_titles(char** titles, size_t count) {
+  if (!hook_started) {
+    // Without a worker there is no target, and the next start sets its own titles.
+    free_titles(titles, count);
+    return;
+  }
   uv_mutex_lock(&target_mutex);
-
-  if (target_info.window_id != XCB_WINDOW_NONE) {
-    uint32_t mask[] = { XCB_EVENT_MASK_NO_EVENT };
-    xcb_change_window_attributes(x_conn, target_info.window_id, XCB_CW_EVENT_MASK, mask);
-    target_info.window_id = XCB_WINDOW_NONE;
-    target_info.is_focused = false;
-    target_info.is_destroyed = false;
-
-    struct ow_event e = { .type = OW_DETACH };
-    ow_emit_event(&e);
+  if (queued_titles.pending) {
+    free_titles(queued_titles.titles, queued_titles.count);
   }
-
-  if (target_info.titles) {
-    for (size_t i = 0; i < target_info.titles_count; i++) {
-      free(target_info.titles[i]);
-    }
-    free(target_info.titles);
-  }
-  target_info.titles = titles;
-  target_info.titles_count = count;
-
+  queued_titles.pending = true;
+  queued_titles.titles = titles;
+  queued_titles.count = count;
   uv_mutex_unlock(&target_mutex);
+  eventfd_write(retarget_fd, 1);
+}
 
-  if (hook_started) {
-    eventfd_write(retarget_fd, 1);
-  }
+void ow_set_target_titles(char** titles, size_t count) {
+  queue_titles(titles, count);
 }
 
 void ow_clear_target(void) {
-  uv_mutex_lock(&target_mutex);
-
-  if (target_info.window_id != XCB_WINDOW_NONE) {
-    uint32_t mask[] = { XCB_EVENT_MASK_NO_EVENT };
-    xcb_change_window_attributes(x_conn, target_info.window_id, XCB_CW_EVENT_MASK, mask);
-    target_info.window_id = XCB_WINDOW_NONE;
-    target_info.is_focused = false;
-    target_info.is_destroyed = false;
-
-    struct ow_event e = { .type = OW_DETACH };
-    ow_emit_event(&e);
-  }
-
-  if (target_info.titles) {
-    for (size_t i = 0; i < target_info.titles_count; i++) {
-      free(target_info.titles[i]);
-    }
-    free(target_info.titles);
-  }
-  target_info.titles = NULL;
-  target_info.titles_count = 0;
-
-  uv_mutex_unlock(&target_mutex);
+  queue_titles(NULL, 0);
 }
 
 void ow_stop_hook(void) {
@@ -462,6 +480,13 @@ void ow_stop_hook(void) {
   stop_pipe[0] = stop_pipe[1] = -1;
   close(retarget_fd);
   retarget_fd = -1;
+  // The worker has exited, so a later start begins without a stale target.
+  free_titles(queued_titles.titles, queued_titles.count);
+  queued_titles.pending = false;
+  queued_titles.titles = NULL;
+  queued_titles.count = 0;
+  free_titles(target_info.titles, target_info.titles_count);
+  target_info = (struct ow_target_window){ .window_id = XCB_WINDOW_NONE };
   uv_mutex_destroy(&target_mutex);
 }
 

@@ -21,6 +21,7 @@ try {
     '-D_GNU_SOURCE', '-std=c11', '-g', '-fsanitize=address,undefined',
     '-I', source, 'scripts/test-linux-tracker.c', `${source}/x11.c`,
     '-Wl,--wrap=xcb_connect', '-Wl,--wrap=xcb_disconnect', '-Wl,--wrap=xcb_poll_for_event', '-Wl,--wrap=poll',
+    '-Wl,--wrap=xcb_get_geometry_reply',
     '-lxcb', '-luv', '-pthread', '-o', binary,
   ])
   run(binary, [])
