@@ -2,10 +2,11 @@
  * overlay-wayland-host: presents Electron overlay windows as layer-shell
  * surfaces. The wire protocol is documented in README.md next to this file.
  */
+#include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
-#include <linux/input-event-codes.h>
+#include <linux/input.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -14,6 +15,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/inotify.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/timerfd.h>
@@ -38,6 +41,9 @@
 #define COMMAND_LINE_MAX ((size_t)256 << 20)
 #define REPEAT_BURST_MAX 32
 #define SEAT_GLOBALS_MAX 16
+#define EVDEV_DIR "/dev/input"
+#define BITS_PER_LONG (sizeof(unsigned long) * CHAR_BIT)
+#define BITS_LONGS(bits) (((bits) + BITS_PER_LONG - 1) / BITS_PER_LONG)
 
 /* Utilities */
 
@@ -332,7 +338,9 @@ struct buffer {
 	struct wl_list link; /* in surface.retired while retired */
 	struct surface *owner;
 	struct wl_buffer *wl;
+	uint32_t pool;
 	int index;
+	/* Attached to a surface and not yet released by the compositor. */
 	bool busy, retired;
 };
 
@@ -367,7 +375,10 @@ struct surface {
 	struct buffer *buffers[2];
 	int32_t buffer_width, buffer_height;
 	struct wl_list retired;
-	int last_index;
+	uint32_t pool;
+	/* Buffer committed while the surface could not show it, presented on the
+	 * next configure. Never attached, so it is not busy. */
+	int pending_index;
 };
 
 struct toplevel {
@@ -422,6 +433,18 @@ struct clip_read {
 
 struct seat_global {
 	uint32_t name, version;
+};
+
+struct evdev_device {
+	struct wl_list link;
+	int fd;
+	dev_t rdev;
+	char *name; /* entry in EVDEV_DIR */
+	/* Events are discarded from SYN_DROPPED until the next SYN_REPORT. */
+	bool dropping;
+	/* Keys and buttons currently down, to resync after SYN_DROPPED and to
+	 * release them when the device disappears. */
+	unsigned long keys[BITS_LONGS(KEY_CNT)];
 };
 
 static struct host {
@@ -481,10 +504,19 @@ static struct host {
 	bool repeating;
 	int repeat_fd;
 
+	bool evdev_on;
+	int evdev_inotify_fd;
+	struct wl_list evdev_devices;
+	int evdev_reported; /* device count last emitted, -1 for none */
+	/* Devices holding each key, so a key held on two keyboards is reported
+	 * as one press and one release. */
+	uint16_t evdev_key_holders[KEY_CNT];
+
 	struct strbuf stdin_buf;
 	bool stdin_discarding;
 	struct strbuf event;
 } host;
+
 
 /* Events */
 
@@ -583,6 +615,22 @@ static void fatal(const char *fmt, ...)
 	ev_str("message", message);
 	ev_end();
 	exit(1);
+}
+
+static void emit_error(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+
+/* Non-fatal error the client may be waiting on, such as a failed pool. */
+static void emit_error(const char *fmt, ...)
+{
+	char message[512];
+	va_list args;
+	va_start(args, fmt);
+	vsnprintf(message, sizeof(message), fmt, args);
+	va_end(args);
+	log_msg("%s", message);
+	ev_begin("error");
+	ev_str("message", message);
+	ev_end();
 }
 
 static void display_failed(void)
@@ -887,10 +935,11 @@ static struct surface *surface_from_wl(struct wl_surface *wl)
 	return NULL;
 }
 
-static void emit_release(struct surface *surface, int index)
+static void emit_release(struct surface *surface, uint32_t pool, int index)
 {
 	ev_begin("release");
 	ev_sid(surface);
+	ev_int("pool", pool);
 	ev_int("index", index);
 	ev_end();
 }
@@ -913,7 +962,7 @@ static void buffer_release(void *data, struct wl_buffer *wl)
 	if (!buffer->busy)
 		return;
 	buffer->busy = false;
-	emit_release(buffer->owner, buffer->index);
+	emit_release(buffer->owner, buffer->pool, buffer->index);
 }
 
 static const struct wl_buffer_listener buffer_listener = {
@@ -970,9 +1019,9 @@ static void keyboard_clear_focus(void)
 	keyboard_stop_repeat();
 }
 
-/* Destroys the layer surface and wl_surface. Busy buffers of the current pool
- * become free; `release` is emitted for them when emit_releases is set. */
-static void surface_unmap(struct surface *surface, bool emit_releases)
+/* Destroys the layer surface and wl_surface. Attached buffers stay busy until
+ * the compositor releases them. */
+static void surface_unmap(struct surface *surface)
 {
 	if (!surface->wl)
 		return;
@@ -994,15 +1043,6 @@ static void surface_unmap(struct surface *surface, bool emit_releases)
 	surface->wl = NULL;
 	surface->output = NULL;
 	surface->configured = false;
-	surface_destroy_retired(surface);
-	for (int i = 0; i < 2; i++) {
-		struct buffer *buffer = surface->buffers[i];
-		if (!buffer || !buffer->busy)
-			continue;
-		buffer->busy = false;
-		if (emit_releases)
-			emit_release(surface, i);
-	}
 }
 
 static void surface_apply_geometry(struct surface *surface)
@@ -1102,30 +1142,25 @@ static void layer_surface_configure(void *data, struct zwlr_layer_surface_v1 *la
 {
 	struct surface *surface = data;
 	zwlr_layer_surface_v1_ack_configure(layer, serial);
-	/* A new layer surface shows the last committed buffer again, which makes
-	 * that buffer busy; `attached` tells the client so it does not reuse it. */
-	int attached = -1;
-	if (!surface->configured) {
-		surface->configured = true;
-		if (surface->last_index >= 0 && surface->buffers[surface->last_index])
-			attached = surface->last_index;
-	}
 	ev_begin("configure");
 	ev_sid(surface);
 	ev_int("width", width);
 	ev_int("height", height);
-	ev_int("attached", attached);
 	ev_end();
-	if (attached >= 0)
-		surface_present(surface, attached, NULL);
-	else
+	int pending = surface->configured ? -1 : surface->pending_index;
+	surface->configured = true;
+	if (pending >= 0 && surface->buffers[pending]) {
+		surface->pending_index = -1;
+		surface_present(surface, pending, NULL);
+	} else {
 		wl_surface_commit(surface->wl);
+	}
 }
 
 static void layer_surface_closed(void *data, struct zwlr_layer_surface_v1 *layer)
 {
 	struct surface *surface = data;
-	surface_unmap(surface, true);
+	surface_unmap(surface);
 	surface->visible = false;
 	ev_begin("closed");
 	ev_sid(surface);
@@ -1178,7 +1213,7 @@ static void surface_buffers_destroy(struct surface *surface)
 
 static void surface_destroy(struct surface *surface)
 {
-	surface_unmap(surface, false);
+	surface_unmap(surface);
 	surface_buffers_destroy(surface);
 	wl_list_remove(&surface->link);
 	free(surface->sid);
@@ -1488,6 +1523,7 @@ static void emit_key(uint32_t keycode, bool pressed, bool repeat)
 	ev_bool("repeat", repeat);
 	ev_str("keysym", keysym);
 	ev_int("sym", sym);
+	ev_int("code", (long long)keycode - 8);
 	ev_strn("text", text, (size_t)text_len);
 	ev_key("mods");
 	static const struct {
@@ -2330,7 +2366,11 @@ static void registry_global_remove(void *data, struct wl_registry *registry, uin
 		return;
 	}
 	if (name == host.layer_shell_global && host.layer_shell) {
-		zwlr_layer_shell_v1_destroy(host.layer_shell);
+		if (zwlr_layer_shell_v1_get_version(host.layer_shell) >=
+		    ZWLR_LAYER_SHELL_V1_DESTROY_SINCE_VERSION)
+			zwlr_layer_shell_v1_destroy(host.layer_shell);
+		else
+			wl_proxy_destroy((struct wl_proxy *)host.layer_shell);
 		host.layer_shell = NULL;
 	} else if (name == host.viewporter_global && host.viewporter) {
 		wp_viewporter_destroy(host.viewporter);
@@ -2361,6 +2401,351 @@ static const struct wl_registry_listener registry_listener = {
 	.global = registry_global,
 	.global_remove = registry_global_remove,
 };
+
+/* Shared helpers */
+
+static bool bit_test(const unsigned long *bits, unsigned bit)
+{
+	return bits[bit / BITS_PER_LONG] >> (bit % BITS_PER_LONG) & 1;
+}
+
+static void bit_assign(unsigned long *bits, unsigned bit, bool value)
+{
+	unsigned long mask = 1UL << (bit % BITS_PER_LONG);
+	if (value)
+		bits[bit / BITS_PER_LONG] |= mask;
+	else
+		bits[bit / BITS_PER_LONG] &= ~mask;
+}
+
+/* Evdev. Devices are never grabbed: the compositor keeps receiving every
+ * event, the host only observes them. */
+
+static void emit_input_key(unsigned code, int32_t value)
+{
+	ev_begin("input");
+	ev_str("kind", "key");
+	ev_int("code", code);
+	ev_int("value", value);
+	ev_end();
+}
+
+static void emit_input_wheel(int32_t value, bool horizontal)
+{
+	ev_begin("input");
+	ev_str("kind", "wheel");
+	ev_int("value", value);
+	ev_bool("horizontal", horizontal);
+	ev_end();
+}
+
+static void evdev_report_count(bool always)
+{
+	int count = wl_list_length(&host.evdev_devices);
+	if (!always && count == host.evdev_reported)
+		return;
+	host.evdev_reported = count;
+	ev_begin("evdev");
+	ev_int("devices", count);
+	ev_end();
+}
+
+struct evdev_caps {
+	unsigned long types[BITS_LONGS(EV_CNT)];
+	unsigned long keys[BITS_LONGS(KEY_CNT)];
+	unsigned long rels[BITS_LONGS(REL_CNT)];
+};
+
+/* Keyboards (letter keys), mice (left button) and wheels. */
+static bool evdev_caps_wanted(const struct evdev_caps *caps)
+{
+	return (bit_test(caps->types, EV_KEY) &&
+		(bit_test(caps->keys, KEY_A) || bit_test(caps->keys, BTN_LEFT))) ||
+	       (bit_test(caps->types, EV_REL) && bit_test(caps->rels, REL_WHEEL));
+}
+
+static bool evdev_is_wanted(int fd)
+{
+	/* Keys an app injects through ydotoold (KWin has no virtual keyboard)
+	 * must not come back as input and fire its own hotkeys. */
+	char name[128] = { 0 };
+	if (ioctl(fd, EVIOCGNAME(sizeof(name) - 1), name) >= 0 && strcmp(name, "ydotoold virtual device") == 0)
+		return false;
+	struct evdev_caps caps = { 0 };
+	if (ioctl(fd, EVIOCGBIT(0, sizeof(caps.types)), caps.types) < 0)
+		return false;
+	ioctl(fd, EVIOCGBIT(EV_KEY, sizeof(caps.keys)), caps.keys);
+	ioctl(fd, EVIOCGBIT(EV_REL, sizeof(caps.rels)), caps.rels);
+	return evdev_caps_wanted(&caps);
+}
+
+/* Reads a sysfs capability bitmap: hex longs separated by spaces, most
+ * significant first. */
+static bool sysfs_read_bits(const char *name, const char *cap, unsigned long *bits, size_t longs)
+{
+	char path[PATH_MAX], text[1024];
+	snprintf(path, sizeof(path), "/sys/class/input/%s/device/capabilities/%s", name, cap);
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd < 0)
+		return false;
+	ssize_t len = read(fd, text, sizeof(text) - 1);
+	close(fd);
+	if (len <= 0)
+		return false;
+	text[len] = '\0';
+	char *words[64], *save = NULL;
+	size_t count = 0;
+	for (char *word = strtok_r(text, " \n", &save); word && count < ARRAY_LEN(words);
+	     word = strtok_r(NULL, " \n", &save))
+		words[count++] = word;
+	for (size_t i = 0; i < count && i < longs; i++)
+		bits[i] = strtoul(words[count - 1 - i], NULL, 16);
+	return true;
+}
+
+/* Closing an evdev fd waits for an RCU grace period, about 10-30 ms, so
+ * devices whose sysfs capabilities rule them out are not opened at all. When
+ * sysfs is unavailable the device is opened and checked with ioctls. */
+static bool evdev_maybe_wanted(const char *name)
+{
+	struct evdev_caps caps = { 0 };
+	if (!sysfs_read_bits(name, "ev", caps.types, ARRAY_LEN(caps.types)) ||
+	    !sysfs_read_bits(name, "key", caps.keys, ARRAY_LEN(caps.keys)) ||
+	    !sysfs_read_bits(name, "rel", caps.rels, ARRAY_LEN(caps.rels)))
+		return true;
+	return evdev_caps_wanted(&caps);
+}
+
+static struct evdev_device *evdev_find(const char *name)
+{
+	struct evdev_device *device;
+	wl_list_for_each(device, &host.evdev_devices, link) {
+		if (strcmp(device->name, name) == 0)
+			return device;
+	}
+	return NULL;
+}
+
+/* Records a device's key state, reporting the first press and the last
+ * release across devices. */
+static void evdev_set_key(struct evdev_device *device, unsigned code, bool down)
+{
+	if (down == bit_test(device->keys, code))
+		return;
+	bit_assign(device->keys, code, down);
+	if (down && host.evdev_key_holders[code]++ == 0)
+		emit_input_key(code, 1);
+	else if (!down && --host.evdev_key_holders[code] == 0)
+		emit_input_key(code, 0);
+}
+
+static void evdev_close(struct evdev_device *device)
+{
+	close(device->fd);
+	wl_list_remove(&device->link);
+	free(device->name);
+	free(device);
+}
+
+/* Closes a device that went away, releasing its held keys so that none stays
+ * pressed for the client. */
+static void evdev_drop(struct evdev_device *device)
+{
+	for (unsigned code = 0; code < KEY_CNT; code++)
+		evdev_set_key(device, code, false);
+	evdev_close(device);
+}
+
+enum evdev_open_result { EVDEV_OPENED, EVDEV_SKIPPED, EVDEV_DENIED };
+
+static enum evdev_open_result evdev_open(const char *name)
+{
+	if (strncmp(name, "event", 5) != 0 || strchr(name, '/'))
+		return EVDEV_SKIPPED;
+	char path[PATH_MAX];
+	snprintf(path, sizeof(path), EVDEV_DIR "/%s", name);
+	struct stat st;
+	struct evdev_device *existing = evdev_find(name);
+	if (existing && stat(path, &st) == 0 && st.st_rdev == existing->rdev)
+		return EVDEV_OPENED;
+	if (!evdev_maybe_wanted(name))
+		return EVDEV_SKIPPED;
+	int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+	if (fd < 0)
+		return errno == EACCES || errno == EPERM ? EVDEV_DENIED : EVDEV_SKIPPED;
+	if (fstat(fd, &st) < 0 || !S_ISCHR(st.st_mode) || !evdev_is_wanted(fd)) {
+		close(fd);
+		return EVDEV_SKIPPED;
+	}
+	/* The node was replaced by another device with the same name. */
+	if (existing)
+		evdev_drop(existing);
+	struct evdev_device *device = xcalloc(1, sizeof(*device));
+	device->fd = fd;
+	device->rdev = st.st_rdev;
+	device->name = xstrdup(name);
+	/* Keys already down produce a release without a press, never a stuck key. */
+	ioctl(fd, EVIOCGKEY(sizeof(device->keys)), device->keys);
+	for (unsigned code = 0; code < KEY_CNT; code++)
+		host.evdev_key_holders[code] += bit_test(device->keys, code);
+	wl_list_insert(host.evdev_devices.prev, &device->link);
+	return EVDEV_OPENED;
+}
+
+/* Opens every wanted device not open yet. Returns whether any was denied. */
+static bool evdev_scan(void)
+{
+	DIR *dir = opendir(EVDEV_DIR);
+	if (!dir) {
+		log_msg("evdev: cannot open " EVDEV_DIR ": %s", strerror(errno));
+		return false;
+	}
+	bool denied = false;
+	struct dirent *entry;
+	while ((entry = readdir(dir)))
+		denied |= evdev_open(entry->d_name) == EVDEV_DENIED;
+	closedir(dir);
+	return denied;
+}
+
+/* After SYN_DROPPED the kernel discarded events; the current key state is
+ * fetched and the differences reported as presses and releases. */
+static void evdev_resync(struct evdev_device *device)
+{
+	unsigned long keys[BITS_LONGS(KEY_CNT)] = { 0 };
+	if (ioctl(device->fd, EVIOCGKEY(sizeof(keys)), keys) < 0)
+		return;
+	for (unsigned code = 0; code < KEY_CNT; code++)
+		evdev_set_key(device, code, bit_test(keys, code));
+}
+
+static void evdev_handle(struct evdev_device *device, const struct input_event *event)
+{
+	if (event->type == EV_SYN) {
+		if (event->code == SYN_DROPPED) {
+			device->dropping = true;
+		} else if (event->code == SYN_REPORT && device->dropping) {
+			device->dropping = false;
+			evdev_resync(device);
+		}
+		return;
+	}
+	if (device->dropping)
+		return;
+	if (event->type == EV_KEY && event->code < KEY_CNT && event->value >= 0 &&
+	    event->value <= 2) {
+		if (event->value == 2) {
+			if (bit_test(device->keys, event->code))
+				emit_input_key(event->code, 2);
+		} else {
+			evdev_set_key(device, event->code, event->value == 1);
+		}
+	} else if (event->type == EV_REL && (event->code == REL_WHEEL || event->code == REL_HWHEEL) &&
+		   event->value != 0) {
+		emit_input_wheel(event->value, event->code == REL_HWHEEL);
+	}
+}
+
+static void evdev_read(struct evdev_device *device)
+{
+	struct input_event events[64];
+	for (;;) {
+		ssize_t len = read(device->fd, events, sizeof(events));
+		if (len < 0 && errno == EINTR)
+			continue;
+		if (len < 0 && errno == EAGAIN)
+			return;
+		if (len <= 0) {
+			if (len < 0 && errno != ENODEV)
+				log_msg("evdev %s: %s", device->name, strerror(errno));
+			evdev_drop(device);
+			evdev_report_count(false);
+			return;
+		}
+		size_t count = (size_t)len / sizeof(events[0]);
+		for (size_t i = 0; i < count; i++)
+			evdev_handle(device, &events[i]);
+	}
+}
+
+static void evdev_inotify_read(void)
+{
+	char buf[4096] __attribute__((aligned(__alignof__(struct inotify_event))));
+	bool rescan = false;
+	for (;;) {
+		ssize_t len = read(host.evdev_inotify_fd, buf, sizeof(buf));
+		if (len < 0 && errno == EINTR)
+			continue;
+		if (len <= 0)
+			break;
+		for (char *ptr = buf; ptr < buf + len;) {
+			const struct inotify_event *event = (const struct inotify_event *)ptr;
+			ptr += sizeof(*event) + event->len;
+			if (event->mask & IN_Q_OVERFLOW)
+				rescan = true;
+			if (event->len == 0)
+				continue;
+			if (event->mask & IN_DELETE) {
+				struct evdev_device *device = evdev_find(event->name);
+				if (device)
+					evdev_drop(device);
+			} else {
+				/* udev sets permissions after the node is created, so
+				 * IN_ATTRIB retries a device denied on IN_CREATE. */
+				evdev_open(event->name);
+			}
+		}
+	}
+	if (rescan)
+		evdev_scan();
+	evdev_report_count(false);
+}
+
+static void evdev_stop(void)
+{
+	struct evdev_device *device, *tmp;
+	wl_list_for_each_safe(device, tmp, &host.evdev_devices, link)
+		evdev_close(device);
+	memset(host.evdev_key_holders, 0, sizeof(host.evdev_key_holders));
+	if (host.evdev_inotify_fd >= 0)
+		close(host.evdev_inotify_fd);
+	host.evdev_inotify_fd = -1;
+	host.evdev_on = false;
+}
+
+static void cmd_evdev(char **argv, size_t argc)
+{
+	if (strcmp(argv[1], "off") == 0) {
+		bool was_on = host.evdev_on;
+		evdev_stop();
+		if (was_on)
+			evdev_report_count(false);
+		return;
+	}
+	if (strcmp(argv[1], "on") != 0) {
+		log_msg("evdev: expected on or off, got %.64s", argv[1]);
+		return;
+	}
+	host.evdev_on = true;
+	if (host.evdev_inotify_fd < 0) {
+		host.evdev_inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+		if (host.evdev_inotify_fd < 0) {
+			log_msg("evdev: inotify_init1: %s; devices plugged in later are missed",
+				strerror(errno));
+		} else if (inotify_add_watch(host.evdev_inotify_fd, EVDEV_DIR,
+					     IN_CREATE | IN_ATTRIB | IN_DELETE) < 0) {
+			log_msg("evdev: cannot watch " EVDEV_DIR ": %s", strerror(errno));
+			close(host.evdev_inotify_fd);
+			host.evdev_inotify_fd = -1;
+		}
+	}
+	bool denied = evdev_scan();
+	evdev_report_count(true);
+	if (wl_list_empty(&host.evdev_devices))
+		emit_error("evdev: cannot read any keyboard or mouse in " EVDEV_DIR "%s; the user "
+			   "must be in the input group",
+			   denied ? " (permission denied)" : "");
+}
 
 /* Commands */
 
@@ -2397,7 +2782,7 @@ static void cmd_create(char **argv, size_t argc)
 	struct surface *surface = xcalloc(1, sizeof(*surface));
 	surface->sid = xstrdup(argv[1]);
 	surface->numeric_sid = sid_is_numeric(argv[1]);
-	surface->last_index = -1;
+	surface->pending_index = -1;
 	surface->layer_kind = ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY;
 	wl_list_init(&surface->retired);
 	wl_list_insert(host.surfaces.prev, &surface->link);
@@ -2431,7 +2816,7 @@ static void cmd_geometry(char **argv, size_t argc)
 		return;
 	}
 	if (output_for_rect(&rect) != surface->output) {
-		surface_unmap(surface, true);
+		surface_unmap(surface);
 		surface_map(surface);
 		return;
 	}
@@ -2492,7 +2877,7 @@ static void cmd_layer(char **argv, size_t argc)
 		wl_surface_commit(surface->wl);
 		return;
 	}
-	surface_unmap(surface, true);
+	surface_unmap(surface);
 	surface_map(surface);
 }
 
@@ -2567,7 +2952,7 @@ static void cmd_hide(char **argv, size_t argc)
 	if (!surface)
 		return;
 	surface->visible = false;
-	surface_unmap(surface, true);
+	surface_unmap(surface);
 }
 
 static void cmd_raise(char **argv, size_t argc)
@@ -2575,24 +2960,8 @@ static void cmd_raise(char **argv, size_t argc)
 	struct surface *surface = command_surface(argv[0], argv[1]);
 	if (!surface || !surface->wl)
 		return;
-	surface_unmap(surface, true);
+	surface_unmap(surface);
 	surface_map(surface);
-}
-
-static void emit_error(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
-
-/* Non-fatal error the client may be waiting on, such as a failed pool. */
-static void emit_error(const char *fmt, ...)
-{
-	char message[512];
-	va_list args;
-	va_start(args, fmt);
-	vsnprintf(message, sizeof(message), fmt, args);
-	va_end(args);
-	log_msg("%s", message);
-	ev_begin("error");
-	ev_str("message", message);
-	ev_end();
 }
 
 static void cmd_buffers(char **argv, size_t argc)
@@ -2600,11 +2969,16 @@ static void cmd_buffers(char **argv, size_t argc)
 	struct surface *surface = command_surface(argv[0], argv[1]);
 	if (!surface)
 		return;
+	int32_t pool_id;
+	if (!parse_i32(argv[2], &pool_id) || pool_id < 0) {
+		log_msg("buffers: invalid pool");
+		return;
+	}
 	/* Fields are split at every space, so rejoining them restores paths
 	 * that contain spaces. */
-	for (size_t i = 2; i < argc - 3; i++)
+	for (size_t i = 3; i < argc - 3; i++)
 		argv[i][strlen(argv[i])] = ' ';
-	const char *path = argv[2];
+	const char *path = argv[3];
 	int32_t width, height;
 	if (!parse_i32(argv[argc - 2], &width) || !parse_i32(argv[argc - 1], &height) ||
 	    width < 1 || height < 1 || (int64_t)width * height * 8 > INT32_MAX) {
@@ -2640,6 +3014,7 @@ static void cmd_buffers(char **argv, size_t argc)
 		}
 		struct buffer *buffer = xcalloc(1, sizeof(*buffer));
 		buffer->owner = surface;
+		buffer->pool = (uint32_t)pool_id;
 		buffer->index = i;
 		buffer->wl = wl_shm_pool_create_buffer(pool, i * size, width, height, width * 4,
 						       WL_SHM_FORMAT_ARGB8888);
@@ -2649,10 +3024,12 @@ static void cmd_buffers(char **argv, size_t argc)
 	wl_shm_pool_destroy(pool);
 	surface->buffer_width = width;
 	surface->buffer_height = height;
-	surface->last_index = -1;
+	surface->pool = (uint32_t)pool_id;
+	surface->pending_index = -1;
 
 	ev_begin("buffers");
 	ev_sid(surface);
+	ev_int("pool", pool_id);
 	ev_str("path", path);
 	ev_end();
 }
@@ -2660,23 +3037,33 @@ static void cmd_buffers(char **argv, size_t argc)
 static void cmd_commit(char **argv, size_t argc)
 {
 	struct surface *surface = command_surface(argv[0], argv[1]);
-	int32_t index;
+	int32_t pool, index;
 	struct rect damage;
 	if (!surface)
 		return;
-	if (!parse_i32(argv[2], &index) || index < 0 || index > 1 ||
-	    !parse_i32(argv[3], &damage.x) || !parse_i32(argv[4], &damage.y) ||
-	    !parse_i32(argv[5], &damage.width) || !parse_i32(argv[6], &damage.height)) {
+	if (!parse_i32(argv[2], &pool) || pool < 0 || !parse_i32(argv[3], &index) || index < 0 ||
+	    index > 1 || !parse_i32(argv[4], &damage.x) || !parse_i32(argv[5], &damage.y) ||
+	    !parse_i32(argv[6], &damage.width) || !parse_i32(argv[7], &damage.height)) {
 		log_msg("commit: invalid arguments");
 		return;
 	}
-	if (!surface->buffers[index]) {
-		log_msg("commit %s: no buffers", surface->sid);
+	if (!surface->buffers[index] || surface->pool != (uint32_t)pool) {
+		/* The pool failed to open or was replaced. The buffer was never
+		 * attached, so hand it straight back. */
+		log_msg("commit %s: pool %d is not current", surface->sid, pool);
+		emit_release(surface, (uint32_t)pool, index);
 		return;
 	}
-	surface->last_index = index;
-	if (surface->wl && surface->configured)
+	if (surface->wl && surface->configured) {
 		surface_present(surface, index, &damage);
+		return;
+	}
+	/* Only the newest frame is shown once configured; return the one it
+	 * supersedes, which was never attached. */
+	int previous = surface->pending_index;
+	surface->pending_index = index;
+	if (previous >= 0 && previous != index && !surface->buffers[previous]->busy)
+		emit_release(surface, surface->pool, previous);
 }
 
 static void cmd_cursor(char **argv, size_t argc)
@@ -2761,12 +3148,13 @@ static const struct command {
 	{ "show", 2, 2, cmd_show },
 	{ "hide", 2, 2, cmd_hide },
 	{ "raise", 2, 2, cmd_raise },
-	{ "buffers", 5, 0, cmd_buffers },
-	{ "commit", 7, 7, cmd_commit },
+	{ "buffers", 6, 0, cmd_buffers },
+	{ "commit", 8, 8, cmd_commit },
 	{ "cursor", 3, 3, cmd_cursor },
 	{ "activate", 2, 2, cmd_activate },
 	{ "clipboard-set", 2, 3, cmd_clipboard_set },
 	{ "clipboard-clear", 1, 1, cmd_clipboard_clear },
+	{ "evdev", 2, 2, cmd_evdev },
 	{ "quit", 1, 1, cmd_quit },
 };
 
@@ -2863,7 +3251,7 @@ static void emit_ready(void)
 	ev_end();
 }
 
-enum poll_slot { SLOT_DISPLAY, SLOT_STDIN, SLOT_REPEAT, SLOT_FIXED_COUNT };
+enum poll_slot { SLOT_DISPLAY, SLOT_STDIN, SLOT_REPEAT, SLOT_INOTIFY, SLOT_FIXED_COUNT };
 
 static void run(void)
 {
@@ -2888,7 +3276,8 @@ static void run(void)
 		}
 
 		size_t count = SLOT_FIXED_COUNT + ARRAY_LEN(host.clip_reads) +
-			       (size_t)wl_list_length(&host.clip_writes);
+			       (size_t)wl_list_length(&host.clip_writes) +
+			       (size_t)wl_list_length(&host.evdev_devices);
 		if (count > pfds_cap) {
 			pfds_cap = count * 2;
 			pfds = xrealloc(pfds, pfds_cap * sizeof(*pfds));
@@ -2896,7 +3285,13 @@ static void run(void)
 		pfds[SLOT_DISPLAY] = (struct pollfd){ wl_display_get_fd(host.display), display_events, 0 };
 		pfds[SLOT_STDIN] = (struct pollfd){ STDIN_FILENO, POLLIN, 0 };
 		pfds[SLOT_REPEAT] = (struct pollfd){ host.repeat_fd, POLLIN, 0 };
+		/* poll ignores negative fds, which stand for off. */
+		pfds[SLOT_INOTIFY] = (struct pollfd){ host.evdev_inotify_fd, POLLIN, 0 };
 		size_t n = SLOT_FIXED_COUNT;
+		struct evdev_device *device, *device_tmp;
+		wl_list_for_each(device, &host.evdev_devices, link)
+			pfds[n++] = (struct pollfd){ device->fd, POLLIN, 0 };
+		size_t evdev_end = n;
 		for (size_t i = 0; i < ARRAY_LEN(host.clip_reads); i++)
 			pfds[n++] = (struct pollfd){ host.clip_reads[i].fd, POLLIN, 0 };
 		struct clip_write *job, *tmp;
@@ -2921,11 +3316,24 @@ static void run(void)
 
 		if (pfds[SLOT_REPEAT].revents & POLLIN)
 			keyboard_handle_repeat();
+		if (pfds[SLOT_INOTIFY].revents & POLLIN)
+			evdev_inotify_read();
 
-		/* Dispatching may have replaced reads and writes, so the poll results
-		 * are matched to the current jobs by fd. Spurious readiness on a
-		 * reused fd is harmless because all of them are nonblocking. */
-		for (size_t i = SLOT_FIXED_COUNT; i < n; i++) {
+		/* Dispatching may have replaced devices, reads and writes, so the
+		 * poll results are matched to the current ones by fd. Spurious
+		 * readiness on a reused fd is harmless because all of them are
+		 * nonblocking. */
+		for (size_t i = SLOT_FIXED_COUNT; i < evdev_end; i++) {
+			if (!pfds[i].revents)
+				continue;
+			wl_list_for_each_safe(device, device_tmp, &host.evdev_devices, link) {
+				if (device->fd == pfds[i].fd) {
+					evdev_read(device);
+					break;
+				}
+			}
+		}
+		for (size_t i = evdev_end; i < n; i++) {
 			if (!pfds[i].revents || pfds[i].fd < 0)
 				continue;
 			for (size_t r = 0; r < ARRAY_LEN(host.clip_reads); r++) {
@@ -2960,10 +3368,13 @@ int main(int argc, char **argv)
 	wl_list_init(&host.dc_offers);
 	wl_list_init(&host.dc_sources);
 	wl_list_init(&host.clip_writes);
+	wl_list_init(&host.evdev_devices);
 	for (size_t i = 0; i < ARRAY_LEN(host.clip_reads); i++)
 		host.clip_reads[i].fd = -1;
 	host.next_toplevel_id = 1;
 	host.repeat_fd = -1;
+	host.evdev_inotify_fd = -1;
+	host.evdev_reported = -1;
 
 	host.xkb_context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
 	if (!host.xkb_context) {

@@ -2,8 +2,25 @@ import { EventEmitter } from 'node:events'
 import { join } from 'node:path'
 import { throttle } from 'throttle-debounce'
 import { screen } from 'electron'
-import { BrowserWindow, Rectangle, BrowserWindowConstructorOptions } from 'electron'
+import { BrowserWindow, Rectangle, BrowserWindowConstructorOptions, WebPreferences } from 'electron'
+import { layerShellUsable, probeWaylandHost, WaylandHost } from './wayland/host'
+import { adoptLayerWindow, releaseLayerKeyboards } from './wayland/layer-window'
+import { FocusArbiter, ToplevelTracker, type TrackerEvent, x11BoundsToLogical } from './wayland/tracker'
+import { listenNativeInput, type NativeInputEvent } from './wayland/native-input'
 const lib: AddonExports = require('node-gyp-build')(join(__dirname, '..'))
+
+export { layerShellUsable, probeWaylandHost, type HostFeatures, type WaylandOutput } from './wayland/host'
+export {
+  adoptLayerWindow,
+  getLayerWindow,
+  getLayerPointer,
+  releaseLayerKeyboards,
+  type LayerWindow,
+  type LayerWindowOptions
+} from './wayland/layer-window'
+export { setLayerShortcutHandler, type LayerShortcutKey } from './wayland/layer-window'
+export type { NativeInputEvent } from './wayland/native-input'
+export { FocusArbiter, type TrackerEvent } from './wayland/tracker'
 
 interface AddonExports {
   start(
@@ -36,6 +53,13 @@ const addonTracker: TargetTracker = {
   focusTarget: () => lib.focusTarget(),
   stop: () => lib.stopHook()
 }
+
+/** Follows the target for the layer-shell backend. */
+export type LayerTracker = TargetTracker
+
+/** Builds an app's own layer-shell tracker, for example one that reads exact
+ *  geometry from a compositor IPC. It reports through `emit`. */
+export type LayerTrackerFactory = (titles: string[], emit: (event: TrackerEvent) => void) => LayerTracker
 
 enum EventType {
   EVENT_ATTACH = 1,
@@ -88,6 +112,57 @@ export const OVERLAY_WINDOW_OPTS: BrowserWindowConstructorOptions = {
   alwaysOnTop: isMac
 }
 
+/** Web preferences a window needs before `adoptLayerWindow` can present it
+ *  as a layer-shell surface. Merge into the window's own webPreferences. */
+export const LAYER_SHELL_WEB_PREFERENCES: WebPreferences = {
+  offscreen: true,
+  // Hidden offscreen windows would otherwise throttle timers and rAF.
+  backgroundThrottling: false
+}
+
+/**
+ * Input from the target without any X server, for apps using the layer-shell
+ * backend. Each member returns null or 0 where the compositor or permissions
+ * do not allow it.
+ */
+export const waylandNative = {
+  /** Starts reading evdev (needs read access to /dev/input, usually the
+   *  `input` group). See `NativeInputEvent` for what is delivered when. */
+  listen (listener: (event: NativeInputEvent) => void): (() => void) | null {
+    const host = WaylandHost.get()
+    if (!host) return null
+    return listenNativeInput(host, () => OverlayController.targetHasFocus, listener)
+  },
+  /** Number of evdev devices being read; 0 usually means no permission. */
+  inputDevices (): number {
+    return WaylandHost.get()?.evdevDevices ?? 0
+  }
+}
+
+/** Clipboard through the Wayland host's data-control connection. Chromium
+ *  only sees the Wayland clipboard while one of its own windows is focused,
+ *  which an overlay over a game never is. */
+export const waylandClipboard = {
+  available (): boolean {
+    return !!WaylandHost.get()?.features?.dataControl
+  },
+  readText (): string {
+    return WaylandHost.get()?.clipboardText ?? ''
+  },
+  readHTML (): string {
+    return WaylandHost.get()?.clipboardHtml ?? ''
+  },
+  writeText (text: string): void {
+    WaylandHost.get()?.writeClipboard(text)
+  },
+  write (data: { text?: string; html?: string }): void {
+    WaylandHost.get()?.writeClipboard(data.text ?? '', data.html)
+  },
+  clear (): void {
+    WaylandHost.get()?.clearClipboard()
+  }
+}
+
 class OverlayControllerGlobal {
   private isInitialized = false
   private electronWindow?: BrowserWindow
@@ -100,6 +175,9 @@ class OverlayControllerGlobal {
   private macTitleBarHeight = 0
   private attachOptions: AttachOptions = {}
   private tracker: TargetTracker = addonTracker
+  private layerShell = false
+  private createLayerTracker: LayerTrackerFactory | undefined
+  private x11Arbiter: FocusArbiter | null = null
 
   readonly events = new EventEmitter()
 
@@ -182,7 +260,9 @@ class OverlayControllerGlobal {
     if (lastBounds.width === 0 || lastBounds.height === 0) return
     if (!this.electronWindow) return
 
-    if (process.platform === 'win32') {
+    if (this.layerShell) {
+      // Layer-shell targets are tracked in logical coordinates already.
+    } else if (process.platform === 'win32') {
       lastBounds = screen.screenToDipRect(this.electronWindow, this.targetBounds)
     } else if (isLinux) {
       // XWayland reports physical pixels; convert to DIP (logical) for Electron
@@ -206,6 +286,10 @@ class OverlayControllerGlobal {
   }
 
   private handler (e: unknown) {
+    if (this.x11Arbiter) {
+      this.arbitrateX11Event(e as { type: EventType }, this.x11Arbiter)
+      return
+    }
     try {
       switch ((e as { type: EventType }).type) {
         case EventType.EVENT_ATTACH:
@@ -230,6 +314,64 @@ class OverlayControllerGlobal {
     } catch (err) {
       console.error('[electron-overlay-window] handler error:', err)
     }
+  }
+
+  /** X11 target tracking while the overlay is a layer surface: keyboard focus
+   *  in the overlay deactivates the X11 target, which must not hide it. */
+  private arbitrateX11Event (e: { type: EventType }, arbiter: FocusArbiter) {
+    const logical = <T extends Rectangle>(event: T): T =>
+      ({ ...event, ...x11BoundsToLogical(event, WaylandHost.get()?.outputs ?? []) })
+    switch (e.type) {
+      case EventType.EVENT_ATTACH:
+        arbiter.reset(false)
+        this.events.emit('attach', logical(e as AttachEvent & { type: EventType }))
+        break
+      case EventType.EVENT_DETACH:
+        arbiter.reset(false)
+        this.events.emit('detach', e)
+        break
+      case EventType.EVENT_FOCUS:
+        arbiter.setGameFocused(true)
+        break
+      case EventType.EVENT_BLUR:
+        arbiter.setGameFocused(false)
+        break
+      case EventType.EVENT_FULLSCREEN:
+        this.events.emit('fullscreen', e)
+        break
+      case EventType.EVENT_MOVERESIZE:
+        this.events.emit('moveresize', logical(e as MoveresizeEvent & { type: EventType }))
+        break
+    }
+  }
+
+  private emitTrackerEvent (event: TrackerEvent) {
+    const { type, ...payload } = event
+    try {
+      this.events.emit(type, payload)
+    } catch (err) {
+      console.error('[electron-overlay-window] handler error:', err)
+    }
+  }
+
+  /**
+   * Presents overlays as wlr-layer-shell surfaces through the Wayland host
+   * (see src/lib/wayland/README.md). For Electron running with
+   * `--ozone-platform=wayland`; call before `attachByTitle`. Overlay windows
+   * must be created with `LAYER_SHELL_WEB_PREFERENCES`. Returns false when the
+   * compositor lacks layer-shell v4 or the host is not installed.
+   * `createTracker` replaces the built-in target tracking.
+   */
+  useLayerShell (createTracker?: LayerTrackerFactory): boolean {
+    if (this.isInitialized) throw new Error('Call useLayerShell before attaching.')
+    if (!isLinux || !layerShellUsable(probeWaylandHost())) return false
+    this.layerShell = WaylandHost.start() !== null
+    this.createLayerTracker = createTracker
+    return this.layerShell
+  }
+
+  get isLayerShell (): boolean {
+    return this.layerShell
   }
 
   /**
@@ -272,7 +414,9 @@ class OverlayControllerGlobal {
     }
     this.focusNext = 'overlay'
     this.electronWindow.setIgnoreMouseEvents(false)
-    if (isLinux) {
+    if (this.layerShell) {
+      this.electronWindow.focus()
+    } else if (isLinux) {
       lib.activateOverlay()
     } else {
       this.electronWindow.focus()
@@ -312,10 +456,71 @@ class OverlayControllerGlobal {
       this.calculateMacTitleBarHeight()
     }
 
+    if (this.layerShell) {
+      this.attachLayerShell(targetWindowTitles)
+      return
+    }
+
     lib.start(
       this.electronWindow?.getNativeWindowHandle(),
       targetWindowTitles,
       this.handler.bind(this))
+  }
+
+  /** Tracks the target once the Wayland host reports its globals. Until then
+   *  the tracker only records the titles. */
+  private attachLayerShell (titles: string[]) {
+    const host = WaylandHost.get()!
+    if (this.electronWindow) adoptLayerWindow(this.electronWindow)
+    let started: TargetTracker | null = null
+    let stopped = false
+    this.tracker = {
+      setTitles: (next) => {
+        if (started) started.setTitles(next)
+        else titles = next
+      },
+      clear: () => {
+        if (started) started.clear()
+        else titles = []
+      },
+      focusTarget: () => {
+        releaseLayerKeyboards()
+        started?.focusTarget()
+      },
+      stop: () => {
+        stopped = true
+        started?.stop()
+        started = null
+      }
+    }
+    void host.ready().then(() => {
+      if (!stopped) started = this.startLayerTracker(host, titles)
+    })
+  }
+
+  private startLayerTracker (host: WaylandHost, titles: string[]): TargetTracker | null {
+    if (!host.features) {
+      console.error('[electron-overlay-window] the Wayland host did not start; the target is not tracked')
+      return null
+    }
+    const emit = (event: TrackerEvent) => this.emitTrackerEvent(event)
+    if (this.createLayerTracker) return this.createLayerTracker(titles, emit)
+    if (host.features.foreignToplevel) return new ToplevelTracker(host, titles, emit)
+    // KWin and others without foreign-toplevel management: follow an
+    // XWayland target through the X11 backend in tracking-only mode.
+    const arbiter = new FocusArbiter(emit)
+    this.x11Arbiter = arbiter
+    lib.start(undefined, titles, this.handler.bind(this))
+    return {
+      ...addonTracker,
+      // Layer surfaces take keyboard focus without X11, so releasing their
+      // keyboards is enough.
+      focusTarget: () => {},
+      stop: () => {
+        arbiter.stop()
+        addonTracker.stop()
+      }
+    }
   }
 
   setTargetTitles (titles: string[]) {
