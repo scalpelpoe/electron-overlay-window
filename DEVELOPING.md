@@ -5,6 +5,23 @@
 Running `npm run prebuild` and `npx tsc` should build everything needed
 for release.
 
+## Publishing a release
+
+Bump `version` in `package.json`, merge it, then push a matching tag:
+
+```sh
+git tag v4.2.0
+git push origin v4.2.0
+```
+
+CI builds the prebuilds for every platform, compiles `dist/`, packs the
+package and attaches it to a GitHub release for the tag. Apps depend on the
+attached tarball:
+
+```json
+"electron-overlay-window": "https://github.com/scalpelpoe/electron-overlay-window/releases/download/v4.2.0/electron-overlay-window-4.2.0.tgz"
+```
+
 ## Testing with the demo app
 
 When developing, running `npm run demo:electron` or `npm run demo:electron`
