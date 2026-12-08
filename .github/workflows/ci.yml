@@ -98,4 +98,12 @@ jobs:
           echo "::error::$GITHUB_REF_NAME does not match the version in package.json"
           exit 1
         fi
+        # The tag can move while the build runs, so check before creating the
+        # release that it still points at the built commit. The full
+        # refs/tags/ path makes the API resolve annotated tags to the commit.
+        tag_commit=$(gh api "repos/$GITHUB_REPOSITORY/commits/refs/tags/$GITHUB_REF_NAME" --jq .sha)
+        if [ "$tag_commit" != "$GITHUB_SHA" ]; then
+          echo "::error::$GITHUB_REF_NAME now points at $tag_commit, but this package was built from $GITHUB_SHA"
+          exit 1
+        fi
         gh release create "$GITHUB_REF_NAME" "$package" --repo "$GITHUB_REPOSITORY" --title "$GITHUB_REF_NAME" --generate-notes
