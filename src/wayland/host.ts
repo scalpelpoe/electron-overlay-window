@@ -56,7 +56,7 @@ export type SurfaceEvent =
   | { ev: 'button'; sid: number; button: PointerButton; pressed: boolean; x: number; y: number }
   | { ev: 'axis'; sid: number; x: number; y: number; dx: number; dy: number; discreteX: number; discreteY: number }
   | { ev: 'focus'; sid: number; focused: boolean }
-  | { ev: 'key'; sid: number; pressed: boolean; repeat: boolean; keysym: string; sym: number; text: string; mods: KeyMods }
+  | { ev: 'key'; sid: number; pressed: boolean; repeat: boolean; code: number; keysym: string; sym: number; text: string; mods: KeyMods }
 
 type GlobalEvent =
   | ({ ev: 'ready' } & HostFeatures)
@@ -65,6 +65,14 @@ type GlobalEvent =
   | { ev: 'toplevel-closed'; tid: number }
   | { ev: 'clipboard'; text: string | null; html: string | null }
   | { ev: 'error'; message: string }
+  | { ev: 'evdev'; devices: number }
+  | ({ ev: 'input' } & EvdevEvent)
+
+/** A key, button or wheel event read from evdev. Key and button codes are
+ *  evdev codes (`linux/input-event-codes.h`). */
+export type EvdevEvent =
+  | { kind: 'key'; code: number; value: 0 | 1 | 2 }
+  | { kind: 'wheel'; value: number; horizontal: boolean }
 
 type HostEvent = SurfaceEvent | GlobalEvent
 
@@ -138,6 +146,10 @@ export class WaylandHost {
   private readonly outputListeners = new Set<() => void>()
   private readonly restartListeners = new Set<() => void>()
   private readyWaiters: Array<() => void> = []
+  private readonly evdevListeners = new Set<(event: EvdevEvent) => void>()
+  /** Keys and buttons reported down, released for listeners when the host goes away. */
+  private readonly heldEvdev = new Set<number>()
+  evdevDevices = 0
 
   private constructor (private readonly path: string) {}
 
@@ -172,6 +184,17 @@ export class WaylandHost {
     this.child?.stdin.end()
     this.child = null
     this.resolveReady()
+    this.releaseHeldInput()
+  }
+
+  /** Releases keys the current host process can no longer report. */
+  private releaseHeldInput (): void {
+    this.evdevDevices = 0
+    const held = [...this.heldEvdev]
+    this.heldEvdev.clear()
+    for (const code of held) {
+      for (const listener of this.evdevListeners) listener({ kind: 'key', code, value: 0 })
+    }
   }
 
   private spawn (): void {
@@ -192,12 +215,15 @@ export class WaylandHost {
       }
     })
     createInterface({ input: child.stdout }).on('line', (line) => this.handleLine(line))
+    // A restarted host starts with evdev off.
+    if (this.evdevListeners.size > 0) this.send('evdev on')
     child.on('exit', (code, signal) => {
       if (this.child !== child) return
       this.child = null
       if (this.stopped) return
       console.error(LOG_PREFIX, `host exited (${signal ?? code}); restarting`)
       this.toplevels.clear()
+      this.releaseHeldInput()
       setTimeout(() => {
         if (this.stopped) return
         this.spawn()
@@ -246,6 +272,16 @@ export class WaylandHost {
       case 'error':
         console.error(LOG_PREFIX, event.message)
         break
+      case 'evdev':
+        this.evdevDevices = event.devices
+        break
+      case 'input': {
+        const { ev: _, ...input } = event
+        if (input.kind === 'key' && input.value === 1) this.heldEvdev.add(input.code)
+        else if (input.kind === 'key' && input.value === 0) this.heldEvdev.delete(input.code)
+        for (const listener of this.evdevListeners) listener(input)
+        break
+      }
     }
   }
 
@@ -341,6 +377,16 @@ export class WaylandHost {
     this.clipboardHtml = html ?? null
     const encode = (value: string) => Buffer.from(value, 'utf8').toString('base64')
     this.send(`clipboard-set ${encode(text)} ${html ? encode(html) : '-'}`)
+  }
+
+  /** Reads keyboards and mice from evdev while there are listeners. */
+  onEvdev (listener: (event: EvdevEvent) => void): () => void {
+    this.evdevListeners.add(listener)
+    if (this.evdevListeners.size === 1) this.send('evdev on')
+    return () => {
+      this.evdevListeners.delete(listener)
+      if (this.evdevListeners.size === 0) this.send('evdev off')
+    }
   }
 
   clearClipboard (): void {
