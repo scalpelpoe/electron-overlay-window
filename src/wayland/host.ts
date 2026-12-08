@@ -11,6 +11,10 @@ export interface HostFeatures {
   dataControl: boolean
   cursorShape: boolean
   viewporter: boolean
+  virtualKeyboard: boolean
+  /** /dev/uinput is writable, for typing without a virtual keyboard. */
+  uinput: boolean
+  virtualPointer: boolean
 }
 
 /** An output in global logical coordinates. */
@@ -387,6 +391,16 @@ export class WaylandHost {
       this.evdevListeners.delete(listener)
       if (this.evdevListeners.size === 0) this.send('evdev off')
     }
+  }
+
+  /** Presses or releases an evdev key on the host's virtual keyboard, or on
+   *  its uinput keyboard where the compositor offers no virtual keyboard. */
+  virtualKey (code: number, pressed: boolean): void {
+    this.send(`vkey ${code} ${pressed ? 1 : 0}`)
+  }
+
+  warpPointer (x: number, y: number): void {
+    this.send(`warp ${Math.round(x)} ${Math.round(y)}`)
   }
 
   clearClipboard (): void {
