@@ -35,6 +35,7 @@
 #include "wlr-data-control-unstable-v1-client-protocol.h"
 #include "wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
+#include "wlr-screencopy-unstable-v1-client-protocol.h"
 #include "wlr-virtual-pointer-unstable-v1-client-protocol.h"
 #include "xdg-output-unstable-v1-client-protocol.h"
 
@@ -47,6 +48,11 @@
 #define SEAT_GLOBALS_MAX 16
 #define EVDEV_DIR "/dev/input"
 #define UINPUT_PATH "/dev/uinput"
+#define PROBE_NAMESPACE NAMESPACE "-probe"
+/* How long probe surfaces may take to be configured, and how long the pointer
+ * then has to enter one. */
+#define PROBE_MAP_TIMEOUT_MS 1000
+#define PROBE_ENTER_TIMEOUT_MS 200
 #define BITS_PER_LONG (sizeof(unsigned long) * CHAR_BIT)
 #define BITS_LONGS(bits) (((bits) + BITS_PER_LONG - 1) / BITS_PER_LONG)
 
@@ -454,6 +460,30 @@ struct evdev_device {
 	unsigned long keys[BITS_LONGS(KEY_CNT)];
 };
 
+struct capture {
+	struct wl_list link;
+	char *id, *path;
+	struct zwlr_screencopy_frame_v1 *frame;
+	struct wl_buffer *buffer;
+	void *data;
+	size_t size;
+	bool has_shm;
+	uint32_t format, width, height, stride, flags;
+	/* wl_output transform of the captured output, undone when writing. */
+	int32_t transform;
+};
+
+struct probe_surface {
+	struct wl_list link;
+	struct output *output;
+	struct wl_surface *wl;
+	struct zwlr_layer_surface_v1 *layer;
+	struct wp_viewport *viewport;
+	/* Transparent buffer of the configured size, used without wp_viewporter. */
+	struct wl_buffer *buffer;
+	bool committed;
+};
+
 static struct host {
 	bool probe, ready;
 	struct wl_display *display;
@@ -533,14 +563,29 @@ static struct host {
 
 	struct zwlr_virtual_pointer_manager_v1 *vp_manager;
 	uint32_t vp_manager_global;
-	/* Pointer without an output, for warps with virtual-pointer v1. */
+	/* Pointer without an output, for warps with virtual-pointer v1 and for
+	 * probe nudges. */
 	struct zwlr_virtual_pointer_v1 *vpointer;
+
+	struct zwlr_screencopy_manager_v1 *screencopy;
+	uint32_t screencopy_global;
+	struct wl_list captures;
+
+	/* Concurrent probes share one set of surfaces and one result. */
+	char **probe_ids;
+	size_t probe_id_count;
+	struct wl_list probe_surfaces;
+	bool probe_mapped;
+	int probe_fd;
+	struct wl_buffer *probe_buffer; /* 1x1 transparent, shared */
 
 	struct strbuf stdin_buf;
 	bool stdin_discarding;
 	struct strbuf event;
 } host;
 
+static void probe_output_removed(struct output *output);
+static bool probe_pointer_enter(struct wl_surface *wl, wl_fixed_t x, wl_fixed_t y);
 static void vk_keymap_changed(void);
 static void vk_destroy(void);
 static bool uinput_ensure(void);
@@ -891,6 +936,7 @@ static void output_destroy(struct output *output)
 			break;
 		}
 	}
+	probe_output_removed(output);
 	if (output->vpointer)
 		zwlr_virtual_pointer_v1_destroy(output->vpointer);
 	if (output->xdg)
@@ -1386,6 +1432,10 @@ static void pointer_enter(void *data, struct wl_pointer *pointer, uint32_t seria
 			  struct wl_surface *wl, wl_fixed_t x, wl_fixed_t y)
 {
 	host.pointer_serial = serial;
+	if (probe_pointer_enter(wl, x, y)) {
+		host.pointer_focus = NULL;
+		return;
+	}
 	host.pointer_focus = surface_from_wl(wl);
 	host.pointer_x = wl_fixed_to_double(x);
 	host.pointer_y = wl_fixed_to_double(y);
@@ -2385,6 +2435,11 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
 		host.vp_manager =
 			bind_global(name, &zwlr_virtual_pointer_manager_v1_interface, version, 2);
 		host.vp_manager_global = name;
+	} else if (strcmp(interface, zwlr_screencopy_manager_v1_interface.name) == 0) {
+		if (host.screencopy)
+			return;
+		host.screencopy = bind_global(name, &zwlr_screencopy_manager_v1_interface, version, 3);
+		host.screencopy_global = name;
 	}
 }
 
@@ -2447,6 +2502,10 @@ static void registry_global_remove(void *data, struct wl_registry *registry, uin
 		vp_destroy_all();
 		zwlr_virtual_pointer_manager_v1_destroy(host.vp_manager);
 		host.vp_manager = NULL;
+	} else if (name == host.screencopy_global && host.screencopy) {
+		/* Frames in flight are independent objects and finish or fail. */
+		zwlr_screencopy_manager_v1_destroy(host.screencopy);
+		host.screencopy = NULL;
 	}
 }
 
@@ -2455,13 +2514,20 @@ static const struct wl_registry_listener registry_listener = {
 	.global_remove = registry_global_remove,
 };
 
-/* Shared helpers for input injection */
+/* Shared helpers for input injection, capture and probing */
 
 static uint32_t now_ms(void)
 {
 	struct timespec ts;
 	clock_gettime(CLOCK_MONOTONIC, &ts);
 	return (uint32_t)((uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000);
+}
+
+/* Arms a one-shot timer; 0 disarms it. */
+static void timer_arm(int fd, long ms)
+{
+	struct itimerspec spec = { .it_value = { ms / 1000, ms % 1000 * 1000000L } };
+	timerfd_settime(fd, 0, &spec, NULL);
 }
 
 static bool write_all(int fd, const void *data, size_t len)
@@ -2493,6 +2559,23 @@ static int memfd_new(const char *name, size_t size)
 		return -1;
 	}
 	return fd;
+}
+
+/* A fully transparent ARGB8888 buffer. */
+static struct wl_buffer *transparent_buffer_new(int32_t width, int32_t height)
+{
+	if (!host.shm || width < 1 || height < 1 || (int64_t)width * height * 4 > INT32_MAX)
+		return NULL;
+	int32_t size = width * height * 4;
+	int fd = memfd_new("overlay-transparent", (size_t)size);
+	if (fd < 0)
+		return NULL;
+	struct wl_shm_pool *pool = wl_shm_create_pool(host.shm, fd, size);
+	struct wl_buffer *buffer = wl_shm_pool_create_buffer(pool, 0, width, height, width * 4,
+							     WL_SHM_FORMAT_ARGB8888);
+	wl_shm_pool_destroy(pool);
+	close(fd);
+	return buffer;
 }
 
 static bool bit_test(const unsigned long *bits, unsigned bit)
@@ -3144,6 +3227,468 @@ static void cmd_warp(char **argv, size_t argc)
 	wl_display_flush(host.display);
 }
 
+/* Screencopy */
+
+static void capture_free(struct capture *capture)
+{
+	if (capture->frame)
+		zwlr_screencopy_frame_v1_destroy(capture->frame);
+	if (capture->buffer)
+		wl_buffer_destroy(capture->buffer);
+	if (capture->data)
+		munmap(capture->data, capture->size);
+	wl_list_remove(&capture->link);
+	free(capture->id);
+	free(capture->path);
+	free(capture);
+}
+
+static void emit_capture_error(const char *id, const char *fmt, ...)
+	__attribute__((format(printf, 2, 3)));
+
+static void emit_capture_error(const char *id, const char *fmt, ...)
+{
+	char message[512];
+	va_list args;
+	va_start(args, fmt);
+	vsnprintf(message, sizeof(message), fmt, args);
+	va_end(args);
+	log_msg("capture %s: %s", id, message);
+	ev_begin("capture");
+	ev_str("id", id);
+	ev_str("error", message);
+	ev_end();
+}
+
+static bool capture_format_supported(uint32_t format)
+{
+	return format == WL_SHM_FORMAT_ARGB8888 || format == WL_SHM_FORMAT_XRGB8888 ||
+	       format == WL_SHM_FORMAT_ABGR8888 || format == WL_SHM_FORMAT_XBGR8888;
+}
+
+static void capture_copy(struct capture *capture)
+{
+	if (!capture->has_shm) {
+		emit_capture_error(capture->id, "the compositor offers no wl_shm buffer");
+		capture_free(capture);
+		return;
+	}
+	if (!capture_format_supported(capture->format)) {
+		emit_capture_error(capture->id, "unsupported pixel format 0x%08x", capture->format);
+		capture_free(capture);
+		return;
+	}
+	if (!host.shm || capture->width == 0 || capture->height == 0 ||
+	    capture->width > INT32_MAX / 4 || capture->stride < capture->width * 4 ||
+	    (uint64_t)capture->stride * capture->height > INT32_MAX) {
+		emit_capture_error(capture->id, "invalid buffer %ux%u with stride %u",
+				   capture->width, capture->height, capture->stride);
+		capture_free(capture);
+		return;
+	}
+	capture->size = (size_t)capture->stride * capture->height;
+	int fd = memfd_new("overlay-capture", capture->size);
+	void *data = fd < 0 ? MAP_FAILED
+			    : mmap(NULL, capture->size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	if (data == MAP_FAILED) {
+		if (fd >= 0)
+			close(fd);
+		emit_capture_error(capture->id, "cannot allocate the buffer");
+		capture_free(capture);
+		return;
+	}
+	capture->data = data;
+	struct wl_shm_pool *pool = wl_shm_create_pool(host.shm, fd, (int32_t)capture->size);
+	capture->buffer = wl_shm_pool_create_buffer(pool, 0, (int32_t)capture->width,
+						    (int32_t)capture->height,
+						    (int32_t)capture->stride, capture->format);
+	wl_shm_pool_destroy(pool);
+	close(fd);
+	zwlr_screencopy_frame_v1_copy(capture->frame, capture->buffer);
+}
+
+static void capture_frame_buffer(void *data, struct zwlr_screencopy_frame_v1 *frame,
+				 uint32_t format, uint32_t width, uint32_t height, uint32_t stride)
+{
+	struct capture *capture = data;
+	capture->has_shm = true;
+	capture->format = format;
+	capture->width = width;
+	capture->height = height;
+	capture->stride = stride;
+	if (zwlr_screencopy_frame_v1_get_version(frame) <
+	    ZWLR_SCREENCOPY_FRAME_V1_BUFFER_DONE_SINCE_VERSION)
+		capture_copy(capture);
+}
+
+static void capture_frame_flags(void *data, struct zwlr_screencopy_frame_v1 *frame, uint32_t flags)
+{
+	struct capture *capture = data;
+	capture->flags = flags;
+}
+
+/* Size of the captured image as shown, which differs from the buffer when
+ * the output is rotated. */
+static void capture_image_size(const struct capture *capture, uint32_t *width, uint32_t *height)
+{
+	bool rotated = capture->transform & 1;
+	*width = rotated ? capture->height : capture->width;
+	*height = rotated ? capture->width : capture->height;
+}
+
+/* Writes BGRA rows of the image as shown, top row first, with opaque alpha.
+ * Screencopy buffers are in the output's buffer orientation, so the output
+ * transform is applied here. */
+static bool capture_write(const struct capture *capture)
+{
+	/* A new file only: an existing path may be a symlink or a FIFO planted in
+	 * a shared directory. */
+	int fd = open(capture->path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+	if (fd < 0)
+		return false;
+	bool swap = capture->format == WL_SHM_FORMAT_ABGR8888 ||
+		    capture->format == WL_SHM_FORMAT_XBGR8888;
+	bool invert = capture->flags & ZWLR_SCREENCOPY_FRAME_V1_FLAGS_Y_INVERT;
+	bool flipped = capture->transform & WL_OUTPUT_TRANSFORM_FLIPPED;
+	int32_t rotation = capture->transform & 3;
+	uint32_t width, height;
+	capture_image_size(capture, &width, &height);
+	uint32_t max_x = capture->width - 1, max_y = capture->height - 1;
+	size_t row_len = (size_t)width * 4;
+	unsigned char *row = xrealloc(NULL, row_len);
+	bool ok = true;
+	for (uint32_t y = 0; y < height && ok; y++) {
+		for (uint32_t x = 0; x < width; x++) {
+			uint32_t bx, by;
+			switch (rotation) {
+			case WL_OUTPUT_TRANSFORM_90: bx = y, by = max_y - x; break;
+			case WL_OUTPUT_TRANSFORM_180: bx = max_x - x, by = max_y - y; break;
+			case WL_OUTPUT_TRANSFORM_270: bx = max_x - y, by = x; break;
+			default: bx = x, by = y; break;
+			}
+			if (flipped)
+				bx = max_x - bx;
+			if (invert)
+				by = max_y - by;
+			const unsigned char *src = (const unsigned char *)capture->data +
+						   (size_t)by * capture->stride + (size_t)bx * 4;
+			/* Little-endian xRGB8888 is B, G, R, x in memory; xBGR8888 is R, G, B, x. */
+			unsigned char *dst = row + (size_t)x * 4;
+			dst[0] = src[swap ? 2 : 0];
+			dst[1] = src[1];
+			dst[2] = src[swap ? 0 : 2];
+			dst[3] = 0xff;
+		}
+		ok = write_all(fd, row, row_len);
+	}
+	free(row);
+	return close(fd) == 0 && ok;
+}
+
+static void capture_frame_ready(void *data, struct zwlr_screencopy_frame_v1 *frame,
+				uint32_t tv_sec_hi, uint32_t tv_sec_lo, uint32_t tv_nsec)
+{
+	struct capture *capture = data;
+	if (!capture_write(capture)) {
+		emit_capture_error(capture->id, "cannot write %s: %s", capture->path, strerror(errno));
+	} else {
+		uint32_t width, height;
+		capture_image_size(capture, &width, &height);
+		ev_begin("capture");
+		ev_str("id", capture->id);
+		ev_int("width", width);
+		ev_int("height", height);
+		ev_end();
+	}
+	capture_free(capture);
+}
+
+static void capture_frame_failed(void *data, struct zwlr_screencopy_frame_v1 *frame)
+{
+	struct capture *capture = data;
+	emit_capture_error(capture->id, "the compositor failed to capture the output");
+	capture_free(capture);
+}
+
+static void capture_frame_damage(void *data, struct zwlr_screencopy_frame_v1 *frame, uint32_t x,
+				 uint32_t y, uint32_t width, uint32_t height)
+{
+}
+
+static void capture_frame_linux_dmabuf(void *data, struct zwlr_screencopy_frame_v1 *frame,
+				       uint32_t format, uint32_t width, uint32_t height)
+{
+}
+
+static void capture_frame_buffer_done(void *data, struct zwlr_screencopy_frame_v1 *frame)
+{
+	capture_copy(data);
+}
+
+static const struct zwlr_screencopy_frame_v1_listener capture_frame_listener = {
+	.buffer = capture_frame_buffer,
+	.flags = capture_frame_flags,
+	.ready = capture_frame_ready,
+	.failed = capture_frame_failed,
+	.damage = capture_frame_damage,
+	.linux_dmabuf = capture_frame_linux_dmabuf,
+	.buffer_done = capture_frame_buffer_done,
+};
+
+static void cmd_capture(char **argv, size_t argc)
+{
+	const char *id = argv[1];
+	struct rect rect;
+	if (!parse_i32(argv[2], &rect.x) || !parse_i32(argv[3], &rect.y) ||
+	    !parse_i32(argv[4], &rect.width) || !parse_i32(argv[5], &rect.height) ||
+	    rect.width < 1 || rect.height < 1) {
+		emit_capture_error(id, "invalid rectangle");
+		return;
+	}
+	/* The path is the rest of the line and may contain spaces. */
+	for (size_t i = 6; i < argc - 1; i++)
+		argv[i][strlen(argv[i])] = ' ';
+	const char *path = argv[6];
+	if (!*path) {
+		emit_capture_error(id, "empty path");
+		return;
+	}
+	if (!host.screencopy) {
+		emit_capture_error(id, "zwlr_screencopy_manager_v1 is unavailable");
+		return;
+	}
+	struct output *output = output_for_rect(&rect);
+	if (!output) {
+		emit_capture_error(id, "no output");
+		return;
+	}
+	struct rect out = output_logical(output);
+	int64_t left = rect.x, top = rect.y;
+	int64_t right = left + rect.width, bottom = top + rect.height;
+	/* A clipped capture would not match the requested rectangle. */
+	if (left < out.x || top < out.y || right > (int64_t)out.x + out.width ||
+	    bottom > (int64_t)out.y + out.height) {
+		emit_capture_error(id, "the rectangle is not within one output");
+		return;
+	}
+	struct capture *capture = xcalloc(1, sizeof(*capture));
+	capture->id = xstrdup(id);
+	capture->path = xstrdup(path);
+	capture->transform = output->transform;
+	wl_list_insert(&host.captures, &capture->link);
+	capture->frame = zwlr_screencopy_manager_v1_capture_output_region(
+		host.screencopy, 0, output->wl, (int32_t)(left - out.x), (int32_t)(top - out.y),
+		(int32_t)(right - left), (int32_t)(bottom - top));
+	zwlr_screencopy_frame_v1_add_listener(capture->frame, &capture_frame_listener, capture);
+}
+
+/* Pointer probe. No protocol reports the pointer position to a client whose
+ * surface it is not over, so transparent surfaces covering every output are
+ * mapped until one receives wl_pointer.enter. */
+
+static void probe_surface_destroy(struct probe_surface *probe)
+{
+	if (probe->viewport)
+		wp_viewport_destroy(probe->viewport);
+	zwlr_layer_surface_v1_destroy(probe->layer);
+	wl_surface_destroy(probe->wl);
+	if (probe->buffer)
+		wl_buffer_destroy(probe->buffer);
+	wl_list_remove(&probe->link);
+	free(probe);
+}
+
+/* Answers every pending probe and removes the probe surfaces. */
+static void probe_finish(bool found, double x, double y)
+{
+	struct probe_surface *probe, *tmp;
+	wl_list_for_each_safe(probe, tmp, &host.probe_surfaces, link)
+		probe_surface_destroy(probe);
+	timer_arm(host.probe_fd, 0);
+	host.probe_mapped = false;
+	char **ids = host.probe_ids;
+	size_t count = host.probe_id_count;
+	host.probe_ids = NULL;
+	host.probe_id_count = 0;
+	for (size_t i = 0; i < count; i++) {
+		ev_begin("probe");
+		ev_str("id", ids[i]);
+		if (found) {
+			ev_num("x", x);
+			ev_num("y", y);
+		} else {
+			ev_str("x", NULL);
+			ev_str("y", NULL);
+		}
+		ev_end();
+		free(ids[i]);
+	}
+	free(ids);
+}
+
+/* niri does not move pointer focus to a surface mapped under a still pointer,
+ * so a zero relative motion makes it look up the surface again. The pointer
+ * does not move. */
+static void probe_nudge(void)
+{
+	if (!host.vp_manager || !host.seat)
+		return;
+	if (!host.vpointer)
+		host.vpointer =
+			zwlr_virtual_pointer_manager_v1_create_virtual_pointer(host.vp_manager, host.seat);
+	zwlr_virtual_pointer_v1_motion(host.vpointer, now_ms(), 0, 0);
+	zwlr_virtual_pointer_v1_frame(host.vpointer);
+}
+
+static void probe_check_mapped(void)
+{
+	if (host.probe_mapped)
+		return;
+	struct probe_surface *probe;
+	wl_list_for_each(probe, &host.probe_surfaces, link) {
+		if (!probe->committed)
+			return;
+	}
+	host.probe_mapped = true;
+	timer_arm(host.probe_fd, PROBE_ENTER_TIMEOUT_MS);
+	probe_nudge();
+}
+
+static void probe_layer_configure(void *data, struct zwlr_layer_surface_v1 *layer, uint32_t serial,
+				  uint32_t width, uint32_t height)
+{
+	struct probe_surface *probe = data;
+	zwlr_layer_surface_v1_ack_configure(layer, serial);
+	struct rect out = output_logical(probe->output);
+	int32_t w = width ? (int32_t)width : out.width;
+	int32_t h = height ? (int32_t)height : out.height;
+	if (w < 1 || h < 1)
+		w = h = 1;
+	struct wl_buffer *buffer;
+	if (probe->viewport) {
+		if (!host.probe_buffer)
+			host.probe_buffer = transparent_buffer_new(1, 1);
+		buffer = host.probe_buffer;
+		wp_viewport_set_destination(probe->viewport, w, h);
+	} else {
+		/* Without a viewport the buffer sets the surface size, which bounds
+		 * the input region. */
+		if (probe->buffer)
+			wl_buffer_destroy(probe->buffer);
+		probe->buffer = transparent_buffer_new(w, h);
+		buffer = probe->buffer;
+	}
+	if (buffer) {
+		wl_surface_attach(probe->wl, buffer, 0, 0);
+		wl_surface_damage(probe->wl, 0, 0, INT32_MAX, INT32_MAX);
+	}
+	wl_surface_commit(probe->wl);
+	probe->committed = true;
+	probe_check_mapped();
+}
+
+static void probe_layer_closed(void *data, struct zwlr_layer_surface_v1 *layer)
+{
+	probe_surface_destroy(data);
+	if (wl_list_empty(&host.probe_surfaces))
+		probe_finish(false, 0, 0);
+	else
+		probe_check_mapped();
+}
+
+static const struct zwlr_layer_surface_v1_listener probe_layer_listener = {
+	.configure = probe_layer_configure,
+	.closed = probe_layer_closed,
+};
+
+static void probe_begin(void)
+{
+	if (!host.layer_shell || !host.compositor || !host.shm || !host.pointer) {
+		probe_finish(false, 0, 0);
+		return;
+	}
+	struct output *output;
+	wl_list_for_each(output, &host.outputs, link) {
+		if (!output->done)
+			continue;
+		struct probe_surface *probe = xcalloc(1, sizeof(*probe));
+		probe->output = output;
+		probe->wl = wl_compositor_create_surface(host.compositor);
+		probe->layer = zwlr_layer_shell_v1_get_layer_surface(
+			host.layer_shell, probe->wl, output->wl, ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY,
+			PROBE_NAMESPACE);
+		zwlr_layer_surface_v1_add_listener(probe->layer, &probe_layer_listener, probe);
+		zwlr_layer_surface_v1_set_anchor(probe->layer, ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP |
+							       ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+							       ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT |
+							       ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT);
+		zwlr_layer_surface_v1_set_size(probe->layer, 0, 0);
+		zwlr_layer_surface_v1_set_exclusive_zone(probe->layer, -1);
+		zwlr_layer_surface_v1_set_keyboard_interactivity(
+			probe->layer, ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+		if (host.viewporter)
+			probe->viewport = wp_viewporter_get_viewport(host.viewporter, probe->wl);
+		wl_surface_commit(probe->wl);
+		wl_list_insert(host.probe_surfaces.prev, &probe->link);
+	}
+	if (wl_list_empty(&host.probe_surfaces)) {
+		probe_finish(false, 0, 0);
+		return;
+	}
+	timer_arm(host.probe_fd, PROBE_MAP_TIMEOUT_MS);
+}
+
+static void probe_handle_timer(void)
+{
+	uint64_t expirations;
+	if (read(host.probe_fd, &expirations, sizeof(expirations)) != sizeof(expirations))
+		return;
+	if (host.probe_id_count > 0)
+		probe_finish(false, 0, 0);
+}
+
+static bool probe_pointer_enter(struct wl_surface *wl, wl_fixed_t x, wl_fixed_t y)
+{
+	if (!wl)
+		return false;
+	struct probe_surface *probe;
+	wl_list_for_each(probe, &host.probe_surfaces, link) {
+		if (probe->wl != wl)
+			continue;
+		struct rect out = output_logical(probe->output);
+		probe_finish(true, out.x + wl_fixed_to_double(x), out.y + wl_fixed_to_double(y));
+		return true;
+	}
+	return false;
+}
+
+static void probe_output_removed(struct output *output)
+{
+	struct probe_surface *probe, *tmp;
+	bool removed = false;
+	wl_list_for_each_safe(probe, tmp, &host.probe_surfaces, link) {
+		if (probe->output == output) {
+			probe_surface_destroy(probe);
+			removed = true;
+		}
+	}
+	if (!removed)
+		return;
+	if (wl_list_empty(&host.probe_surfaces))
+		probe_finish(false, 0, 0);
+	else
+		probe_check_mapped();
+}
+
+static void cmd_probe(char **argv, size_t argc)
+{
+	host.probe_ids = xrealloc(host.probe_ids, (host.probe_id_count + 1) * sizeof(*host.probe_ids));
+	host.probe_ids[host.probe_id_count++] = xstrdup(argv[1]);
+	/* A probe in progress answers this one too. */
+	if (host.probe_id_count == 1)
+		probe_begin();
+}
+
 /* Commands */
 
 static struct surface *command_surface(const char *command, const char *sid)
@@ -3554,6 +4099,8 @@ static const struct command {
 	{ "evdev", 2, 2, cmd_evdev },
 	{ "vkey", 3, 3, cmd_vkey },
 	{ "warp", 3, 3, cmd_warp },
+	{ "capture", 7, 0, cmd_capture },
+	{ "probe", 2, 2, cmd_probe },
 	{ "quit", 1, 1, cmd_quit },
 };
 
@@ -3650,10 +4197,11 @@ static void emit_ready(void)
 	ev_bool("virtualKeyboard", host.vk_manager != NULL);
 	ev_bool("uinput", access(UINPUT_PATH, W_OK) == 0);
 	ev_bool("virtualPointer", host.vp_manager != NULL);
+	ev_bool("screencopy", host.screencopy != NULL);
 	ev_end();
 }
 
-enum poll_slot { SLOT_DISPLAY, SLOT_STDIN, SLOT_REPEAT, SLOT_INOTIFY, SLOT_FIXED_COUNT };
+enum poll_slot { SLOT_DISPLAY, SLOT_STDIN, SLOT_REPEAT, SLOT_PROBE, SLOT_INOTIFY, SLOT_FIXED_COUNT };
 
 static void run(void)
 {
@@ -3687,6 +4235,7 @@ static void run(void)
 		pfds[SLOT_DISPLAY] = (struct pollfd){ wl_display_get_fd(host.display), display_events, 0 };
 		pfds[SLOT_STDIN] = (struct pollfd){ STDIN_FILENO, POLLIN, 0 };
 		pfds[SLOT_REPEAT] = (struct pollfd){ host.repeat_fd, POLLIN, 0 };
+		pfds[SLOT_PROBE] = (struct pollfd){ host.probe_fd, POLLIN, 0 };
 		/* poll ignores negative fds, which stand for off. */
 		pfds[SLOT_INOTIFY] = (struct pollfd){ host.evdev_inotify_fd, POLLIN, 0 };
 		size_t n = SLOT_FIXED_COUNT;
@@ -3718,6 +4267,8 @@ static void run(void)
 
 		if (pfds[SLOT_REPEAT].revents & POLLIN)
 			keyboard_handle_repeat();
+		if (pfds[SLOT_PROBE].revents & POLLIN)
+			probe_handle_timer();
 		if (pfds[SLOT_INOTIFY].revents & POLLIN)
 			evdev_inotify_read();
 
@@ -3771,6 +4322,8 @@ int main(int argc, char **argv)
 	wl_list_init(&host.dc_sources);
 	wl_list_init(&host.clip_writes);
 	wl_list_init(&host.evdev_devices);
+	wl_list_init(&host.captures);
+	wl_list_init(&host.probe_surfaces);
 	for (size_t i = 0; i < ARRAY_LEN(host.clip_reads); i++)
 		host.clip_reads[i].fd = -1;
 	host.next_toplevel_id = 1;
@@ -3787,7 +4340,8 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	host.repeat_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
-	if (host.repeat_fd < 0) {
+	host.probe_fd = timerfd_create(CLOCK_MONOTONIC, TFD_CLOEXEC | TFD_NONBLOCK);
+	if (host.repeat_fd < 0 || host.probe_fd < 0) {
 		log_msg("timerfd_create: %s", strerror(errno));
 		return 1;
 	}

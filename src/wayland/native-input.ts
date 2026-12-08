@@ -1,3 +1,6 @@
+import { readFileSync, unlinkSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { EvdevEvent, WaylandHost } from './host'
 import { getLayerPointer, hasFocusedLayerWindow } from './layer-window'
 
@@ -44,4 +47,27 @@ export function listenNativeInput (
     if (!pressed) listener({ type: 'keyup', code: event.code, repeat: false })
     else if (targetActive() && !hasFocusedLayerWindow()) listener({ type: 'keydown', code: event.code, repeat: event.value === 2 })
   })
+}
+
+let nextCapture = 1
+
+/** Captures a logical rectangle of the screen as BGRA pixels. */
+export async function captureScreenRegion (
+  host: WaylandHost,
+  rect: { x: number; y: number; width: number; height: number }
+): Promise<{ width: number; height: number; data: Buffer } | null> {
+  // The pool prefix lets the stale-file sweep remove captures of killed processes.
+  const path = join(process.env.XDG_RUNTIME_DIR || tmpdir(), `electron-overlay-window-${process.pid}-capture-${nextCapture++}`)
+  try {
+    const size = await host.capture(rect, path)
+    if (!size) return null
+    const data = readFileSync(path)
+    return data.length === size.width * size.height * 4 ? { ...size, data } : null
+  } catch {
+    return null
+  } finally {
+    try {
+      unlinkSync(path)
+    } catch {}
+  }
 }
