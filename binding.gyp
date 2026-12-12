@@ -1,6 +1,11 @@
 {
   'variables': {
-    'wayland_host%': '<!(node -e "try{require(\'child_process\').execSync(\'pkg-config --exists wayland-client wayland-cursor xkbcommon wayland-scanner\');console.log(process.platform===\'linux\'?1:0)}catch{console.log(0)}")'
+    'wayland_host%': '<!(node -e "try{require(\'child_process\').execSync(\'pkg-config --exists wayland-client wayland-cursor xkbcommon wayland-scanner\');console.log(process.platform===\'linux\'?1:0)}catch{console.log(0)}")',
+    # Optional: KWin window tracking needs libdbus, which Electron links anyway.
+    'wayland_dbus%': '<!(node -e "try{require(\'child_process\').execSync(\'pkg-config --exists dbus-1\');console.log(1)}catch{console.log(0)}")',
+    # Optional: injection through the RemoteDesktop portal. Only the headers
+    # are needed; the host loads libei at run time.
+    'wayland_libei%': '<!(node -e "try{require(\'child_process\').execSync(\'pkg-config --exists libei-1.0\');console.log(1)}catch{console.log(0)}")'
   },
   'targets': [
     {
@@ -84,9 +89,12 @@
             'src/lib/wayland/protocols/ext-data-control-v1.xml',
             'src/lib/wayland/protocols/tablet-v2.xml',
             'src/lib/wayland/protocols/viewporter.xml',
+            'src/lib/wayland/protocols/virtual-keyboard-unstable-v1.xml',
             'src/lib/wayland/protocols/wlr-data-control-unstable-v1.xml',
             'src/lib/wayland/protocols/wlr-foreign-toplevel-management-unstable-v1.xml',
             'src/lib/wayland/protocols/wlr-layer-shell-unstable-v1.xml',
+            'src/lib/wayland/protocols/wlr-screencopy-unstable-v1.xml',
+            'src/lib/wayland/protocols/wlr-virtual-pointer-unstable-v1.xml',
             'src/lib/wayland/protocols/xdg-output-unstable-v1.xml',
             'src/lib/wayland/protocols/xdg-shell.xml'
           ],
@@ -112,7 +120,38 @@
             'libraries': [
               '<!@(pkg-config --libs wayland-client wayland-cursor xkbcommon)'
             ]
-          }
+          },
+          'conditions': [
+            ['wayland_dbus==1', {
+              'defines': [
+                'HAVE_DBUS'
+              ],
+              'cflags': ['<!@(pkg-config --cflags dbus-1)'],
+              'sources': [
+                'src/lib/wayland/bus.c',
+                'src/lib/wayland/kwin.c'
+              ],
+              'link_settings': {
+                'libraries': [
+                  '<!@(pkg-config --libs dbus-1)'
+                ]
+              }
+            }],
+            ['wayland_dbus==1 and wayland_libei==1', {
+              'defines': [
+                'HAVE_REMOTE_DESKTOP'
+              ],
+              'cflags': ['<!@(pkg-config --cflags libei-1.0)'],
+              'sources': [
+                'src/lib/wayland/remote-desktop.c'
+              ],
+              'link_settings': {
+                'libraries': [
+                  '-ldl'
+                ]
+              }
+            }]
+          ]
         }
       ]
     }]
