@@ -5,6 +5,8 @@ import { screen } from 'electron'
 import { BrowserWindow, Rectangle, BrowserWindowConstructorOptions } from 'electron'
 const lib: AddonExports = require('node-gyp-build')(join(__dirname, '..'))
 
+export { layerShellUsable, probeWaylandHost, type HostFeatures, type WaylandOutput } from './wayland/host'
+
 interface AddonExports {
   start(
     overlayWindowId: Buffer | undefined,
