@@ -6,6 +6,7 @@ import { BrowserWindow, Rectangle, BrowserWindowConstructorOptions, WebPreferenc
 import { layerShellUsable, probeWaylandHost, WaylandHost } from './wayland/host'
 import { adoptLayerWindow, releaseLayerKeyboards } from './wayland/layer-window'
 import { FocusArbiter, ToplevelTracker, type TrackerEvent, x11BoundsToLogical } from './wayland/tracker'
+import { listenNativeInput, type NativeInputEvent } from './wayland/native-input'
 const lib: AddonExports = require('node-gyp-build')(join(__dirname, '..'))
 
 export { layerShellUsable, probeWaylandHost, type HostFeatures, type WaylandOutput } from './wayland/host'
@@ -17,7 +18,8 @@ export {
   type LayerWindow,
   type LayerWindowOptions
 } from './wayland/layer-window'
-export { setLayerShortcutHandler } from './wayland/layer-window'
+export { setLayerShortcutHandler, type LayerShortcutKey } from './wayland/layer-window'
+export type { NativeInputEvent } from './wayland/native-input'
 export { FocusArbiter, type TrackerEvent } from './wayland/tracker'
 
 interface AddonExports {
@@ -116,6 +118,25 @@ export const LAYER_SHELL_WEB_PREFERENCES: WebPreferences = {
   offscreen: true,
   // Hidden offscreen windows would otherwise throttle timers and rAF.
   backgroundThrottling: false
+}
+
+/**
+ * Input from the target without any X server, for apps using the layer-shell
+ * backend. Each member returns null or 0 where the compositor or permissions
+ * do not allow it.
+ */
+export const waylandNative = {
+  /** Starts reading evdev (needs read access to /dev/input, usually the
+   *  `input` group). See `NativeInputEvent` for what is delivered when. */
+  listen (listener: (event: NativeInputEvent) => void): (() => void) | null {
+    const host = WaylandHost.get()
+    if (!host) return null
+    return listenNativeInput(host, () => OverlayController.targetHasFocus, listener)
+  },
+  /** Number of evdev devices being read; 0 usually means no permission. */
+  inputDevices (): number {
+    return WaylandHost.get()?.evdevDevices ?? 0
+  }
 }
 
 /** Clipboard through the Wayland host's data-control connection. Chromium
