@@ -3,13 +3,13 @@ import { join } from 'node:path'
 import { throttle } from 'throttle-debounce'
 import { screen } from 'electron'
 import { BrowserWindow, Rectangle, BrowserWindowConstructorOptions, WebPreferences } from 'electron'
-import { layerShellUsable, probeWaylandHost, WaylandHost } from './wayland/host'
+import { layerShellUsable, probeWaylandHost, WaylandHost, windowTracking } from './wayland/host'
 import { adoptLayerWindow, releaseLayerKeyboards } from './wayland/layer-window'
 import { FocusArbiter, ToplevelTracker, type TrackerEvent, x11BoundsToLogical } from './wayland/tracker'
 import { captureScreenRegion, listenNativeInput, type NativeInputEvent } from './wayland/native-input'
 const lib: AddonExports = require('node-gyp-build')(join(__dirname, '..'))
 
-export { layerShellUsable, probeWaylandHost, type HostFeatures, type WaylandOutput } from './wayland/host'
+export { layerShellUsable, probeWaylandHost, windowTracking, type HostFeatures, type WaylandOutput } from './wayland/host'
 export {
   adoptLayerWindow,
   getLayerWindow,
@@ -531,9 +531,9 @@ class OverlayControllerGlobal {
     }
     const emit = (event: TrackerEvent) => this.emitTrackerEvent(event)
     if (this.createLayerTracker) return this.createLayerTracker(titles, emit)
-    if (host.features.foreignToplevel) return new ToplevelTracker(host, titles, emit)
-    // KWin and others without foreign-toplevel management: follow an
-    // XWayland target through the X11 backend in tracking-only mode.
+    if (windowTracking(host.features)) return new ToplevelTracker(host, titles, emit)
+    // Compositors without a way to track windows: follow an XWayland
+    // target through the X11 backend in tracking-only mode.
     const arbiter = new FocusArbiter(emit)
     this.x11Arbiter = arbiter
     lib.start(undefined, titles, this.handler.bind(this))
