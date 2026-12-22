@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <linux/input.h>
+#include <linux/uinput.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdarg.h>
@@ -20,6 +21,7 @@
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/timerfd.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <wayland-client.h>
@@ -29,9 +31,11 @@
 #include "cursor-shape-v1-client-protocol.h"
 #include "ext-data-control-v1-client-protocol.h"
 #include "viewporter-client-protocol.h"
+#include "virtual-keyboard-unstable-v1-client-protocol.h"
 #include "wlr-data-control-unstable-v1-client-protocol.h"
 #include "wlr-foreign-toplevel-management-unstable-v1-client-protocol.h"
 #include "wlr-layer-shell-unstable-v1-client-protocol.h"
+#include "wlr-virtual-pointer-unstable-v1-client-protocol.h"
 #include "xdg-output-unstable-v1-client-protocol.h"
 
 #define ARRAY_LEN(a) (sizeof(a) / sizeof((a)[0]))
@@ -42,6 +46,7 @@
 #define REPEAT_BURST_MAX 32
 #define SEAT_GLOBALS_MAX 16
 #define EVDEV_DIR "/dev/input"
+#define UINPUT_PATH "/dev/uinput"
 #define BITS_PER_LONG (sizeof(unsigned long) * CHAR_BIT)
 #define BITS_LONGS(bits) (((bits) + BITS_PER_LONG - 1) / BITS_PER_LONG)
 
@@ -327,6 +332,8 @@ struct output {
 	struct rect logical;
 	bool has_logical_position, has_logical_size;
 	bool done;
+	/* Virtual pointer mapped to this output, from virtual-pointer v2. */
+	struct zwlr_virtual_pointer_v1 *vpointer;
 };
 
 enum keyboard_mode { KEYBOARD_NONE, KEYBOARD_ON_DEMAND, KEYBOARD_EXCLUSIVE };
@@ -512,11 +519,32 @@ static struct host {
 	 * as one press and one release. */
 	uint16_t evdev_key_holders[KEY_CNT];
 
+	struct zwp_virtual_keyboard_manager_v1 *vk_manager;
+	uint32_t vk_manager_global;
+	struct zwp_virtual_keyboard_v1 *vk;
+	struct xkb_state *vk_state;
+	char *vk_keymap_text; /* the keymap uploaded to vk */
+	bool vk_default_keymap; /* vk was created before the seat sent a keymap */
+
+	/* uinput keyboard, for compositors without a virtual keyboard. */
+	int uinput_fd;
+	bool uinput_failed;
+	char uinput_phys[64]; /* identifies it among the evdev devices */
+
+	struct zwlr_virtual_pointer_manager_v1 *vp_manager;
+	uint32_t vp_manager_global;
+	/* Pointer without an output, for warps with virtual-pointer v1. */
+	struct zwlr_virtual_pointer_v1 *vpointer;
+
 	struct strbuf stdin_buf;
 	bool stdin_discarding;
 	struct strbuf event;
 } host;
 
+static void vk_keymap_changed(void);
+static void vk_destroy(void);
+static bool uinput_ensure(void);
+static void vp_destroy_all(void);
 
 /* Events */
 
@@ -863,6 +891,8 @@ static void output_destroy(struct output *output)
 			break;
 		}
 	}
+	if (output->vpointer)
+		zwlr_virtual_pointer_v1_destroy(output->vpointer);
 	if (output->xdg)
 		zxdg_output_v1_destroy(output->xdg);
 	if (wl_output_get_version(output->wl) >= WL_OUTPUT_RELEASE_SINCE_VERSION)
@@ -1574,6 +1604,7 @@ static void keyboard_keymap(void *data, struct wl_keyboard *keyboard, uint32_t f
 	xkb_keymap_unref(host.keymap);
 	host.keymap = keymap;
 	host.xkb_state = state;
+	vk_keymap_changed();
 }
 
 static void keyboard_enter(void *data, struct wl_keyboard *keyboard, uint32_t serial,
@@ -2278,6 +2309,8 @@ static void seat_release(void)
 {
 	if (!host.seat)
 		return;
+	vk_destroy();
+	vp_destroy_all();
 	pointer_release();
 	keyboard_release();
 	dc_device_destroy();
@@ -2340,6 +2373,18 @@ static void registry_global(void *data, struct wl_registry *registry, uint32_t n
 		host.dc_wlr_global = name;
 		host.dc_wlr_version = version;
 		dc_manager_bind();
+	} else if (strcmp(interface, zwp_virtual_keyboard_manager_v1_interface.name) == 0) {
+		if (host.vk_manager)
+			return;
+		host.vk_manager =
+			bind_global(name, &zwp_virtual_keyboard_manager_v1_interface, version, 1);
+		host.vk_manager_global = name;
+	} else if (strcmp(interface, zwlr_virtual_pointer_manager_v1_interface.name) == 0) {
+		if (host.vp_manager)
+			return;
+		host.vp_manager =
+			bind_global(name, &zwlr_virtual_pointer_manager_v1_interface, version, 2);
+		host.vp_manager_global = name;
 	}
 }
 
@@ -2394,6 +2439,14 @@ static void registry_global_remove(void *data, struct wl_registry *registry, uin
 			dc_manager_destroy();
 			dc_manager_bind();
 		}
+	} else if (name == host.vk_manager_global && host.vk_manager) {
+		vk_destroy();
+		zwp_virtual_keyboard_manager_v1_destroy(host.vk_manager);
+		host.vk_manager = NULL;
+	} else if (name == host.vp_manager_global && host.vp_manager) {
+		vp_destroy_all();
+		zwlr_virtual_pointer_manager_v1_destroy(host.vp_manager);
+		host.vp_manager = NULL;
 	}
 }
 
@@ -2402,7 +2455,45 @@ static const struct wl_registry_listener registry_listener = {
 	.global_remove = registry_global_remove,
 };
 
-/* Shared helpers */
+/* Shared helpers for input injection */
+
+static uint32_t now_ms(void)
+{
+	struct timespec ts;
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (uint32_t)((uint64_t)ts.tv_sec * 1000 + (uint64_t)ts.tv_nsec / 1000000);
+}
+
+static bool write_all(int fd, const void *data, size_t len)
+{
+	const char *ptr = data;
+	while (len > 0) {
+		ssize_t written = write(fd, ptr, len);
+		if (written < 0 && errno == EINTR)
+			continue;
+		if (written <= 0)
+			return false;
+		ptr += written;
+		len -= (size_t)written;
+	}
+	return true;
+}
+
+/* Returns a zero-filled memfd of `size` bytes, or -1. */
+static int memfd_new(const char *name, size_t size)
+{
+	int fd = memfd_create(name, MFD_CLOEXEC);
+	if (fd < 0) {
+		log_msg("memfd_create: %s", strerror(errno));
+		return -1;
+	}
+	if (ftruncate(fd, (off_t)size) < 0) {
+		log_msg("ftruncate: %s", strerror(errno));
+		close(fd);
+		return -1;
+	}
+	return fd;
+}
 
 static bool bit_test(const unsigned long *bits, unsigned bit)
 {
@@ -2466,6 +2557,9 @@ static bool evdev_caps_wanted(const struct evdev_caps *caps)
 
 static bool evdev_is_wanted(int fd)
 {
+	char phys[sizeof(host.uinput_phys)] = { 0 };
+	if (ioctl(fd, EVIOCGPHYS(sizeof(phys) - 1), phys) > 0 && strcmp(phys, host.uinput_phys) == 0)
+		return false;
 	/* Keys an app injects through ydotoold (KWin has no virtual keyboard)
 	 * must not come back as input and fire its own hotkeys. */
 	char name[128] = { 0 };
@@ -2508,6 +2602,20 @@ static bool sysfs_read_bits(const char *name, const char *cap, unsigned long *bi
  * sysfs is unavailable the device is opened and checked with ioctls. */
 static bool evdev_maybe_wanted(const char *name)
 {
+	char path[PATH_MAX], phys[sizeof(host.uinput_phys)];
+	snprintf(path, sizeof(path), "/sys/class/input/%s/device/phys", name);
+	int fd = open(path, O_RDONLY | O_CLOEXEC);
+	if (fd >= 0) {
+		ssize_t len = read(fd, phys, sizeof(phys) - 1);
+		close(fd);
+		if (len > 0 && phys[len - 1] == '\n')
+			len--;
+		if (len > 0) {
+			phys[len] = '\0';
+			if (strcmp(phys, host.uinput_phys) == 0)
+				return false;
+		}
+	}
 	struct evdev_caps caps = { 0 };
 	if (!sysfs_read_bits(name, "ev", caps.types, ARRAY_LEN(caps.types)) ||
 	    !sysfs_read_bits(name, "key", caps.keys, ARRAY_LEN(caps.keys)) ||
@@ -2727,6 +2835,10 @@ static void cmd_evdev(char **argv, size_t argc)
 		return;
 	}
 	host.evdev_on = true;
+	/* The compositor adds a uinput device asynchronously and drops keys sent
+	 * before that, so it is created ahead of the first key. */
+	if (!host.vk_manager)
+		uinput_ensure();
 	if (host.evdev_inotify_fd < 0) {
 		host.evdev_inotify_fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
 		if (host.evdev_inotify_fd < 0) {
@@ -2745,6 +2857,291 @@ static void cmd_evdev(char **argv, size_t argc)
 		emit_error("evdev: cannot read any keyboard or mouse in " EVDEV_DIR "%s; the user "
 			   "must be in the input group",
 			   denied ? " (permission denied)" : "");
+}
+
+/* Virtual keyboard */
+
+/* Uploads the keymap to the virtual keyboard, unless it is already in use,
+ * and resets the virtual keyboard's modifier state. */
+static bool vk_upload(struct xkb_keymap *keymap)
+{
+	char *text = xkb_keymap_get_as_string(keymap, XKB_KEYMAP_FORMAT_TEXT_V1);
+	if (!text) {
+		log_msg("vkey: cannot serialize the keymap");
+		return false;
+	}
+	if (host.vk_keymap_text && strcmp(text, host.vk_keymap_text) == 0) {
+		free(text);
+		return true;
+	}
+	size_t size = strlen(text) + 1;
+	struct xkb_state *state = xkb_state_new(keymap);
+	int fd = memfd_new("overlay-keymap", 0);
+	if (!state || fd < 0 || !write_all(fd, text, size)) {
+		log_msg("vkey: cannot upload the keymap");
+		if (fd >= 0)
+			close(fd);
+		xkb_state_unref(state);
+		free(text);
+		return false;
+	}
+	/* libwayland duplicates the fd while sending the request. */
+	zwp_virtual_keyboard_v1_keymap(host.vk, WL_KEYBOARD_KEYMAP_FORMAT_XKB_V1, fd,
+				       (uint32_t)size);
+	close(fd);
+	zwp_virtual_keyboard_v1_modifiers(host.vk, 0, 0, 0, 0);
+	xkb_state_unref(host.vk_state);
+	host.vk_state = state;
+	free(host.vk_keymap_text);
+	host.vk_keymap_text = text;
+	return true;
+}
+
+static void vk_destroy(void)
+{
+	if (host.vk)
+		zwp_virtual_keyboard_v1_destroy(host.vk);
+	host.vk = NULL;
+	xkb_state_unref(host.vk_state);
+	host.vk_state = NULL;
+	free(host.vk_keymap_text);
+	host.vk_keymap_text = NULL;
+	host.vk_default_keymap = false;
+}
+
+/* Creates the virtual keyboard with the seat keymap, or the default keymap
+ * when the seat has not sent one. The keymap is set before any key, which
+ * the protocol requires. */
+static bool vk_ensure(void)
+{
+	if (host.vk)
+		return true;
+	if (!host.vk_manager) {
+		log_msg("vkey: zwp_virtual_keyboard_manager_v1 is unavailable");
+		return false;
+	}
+	if (!host.seat) {
+		log_msg("vkey: no seat");
+		return false;
+	}
+	struct xkb_keymap *keymap =
+		host.keymap ? xkb_keymap_ref(host.keymap)
+			    : xkb_keymap_new_from_names(host.xkb_context, NULL,
+							XKB_KEYMAP_COMPILE_NO_FLAGS);
+	if (!keymap) {
+		log_msg("vkey: cannot compile a default keymap");
+		return false;
+	}
+	host.vk = zwp_virtual_keyboard_manager_v1_create_virtual_keyboard(host.vk_manager, host.seat);
+	host.vk_default_keymap = !host.keymap;
+	bool uploaded = vk_upload(keymap);
+	xkb_keymap_unref(keymap);
+	if (!uploaded)
+		vk_destroy();
+	return uploaded;
+}
+
+/* Only the first seat keymap replaces a default one. Later keymap events are
+ * not followed: niri broadcasts a virtual keyboard's keymap to the seat
+ * whenever it types, so following them uploads our own keymap back and forth
+ * between two serializations without end. */
+static void vk_keymap_changed(void)
+{
+	if (!host.vk || !host.vk_default_keymap || !host.keymap)
+		return;
+	host.vk_default_keymap = false;
+	vk_upload(host.keymap);
+}
+
+static void vk_key(uint32_t code, bool pressed)
+{
+	if (!vk_ensure())
+		return;
+	zwp_virtual_keyboard_v1_key(host.vk, now_ms(), code,
+				    pressed ? WL_KEYBOARD_KEY_STATE_PRESSED
+					    : WL_KEYBOARD_KEY_STATE_RELEASED);
+	enum xkb_state_component changed =
+		xkb_state_update_key(host.vk_state, code + 8, pressed ? XKB_KEY_DOWN : XKB_KEY_UP);
+	if (changed)
+		zwp_virtual_keyboard_v1_modifiers(
+			host.vk, xkb_state_serialize_mods(host.vk_state, XKB_STATE_MODS_DEPRESSED),
+			xkb_state_serialize_mods(host.vk_state, XKB_STATE_MODS_LATCHED),
+			xkb_state_serialize_mods(host.vk_state, XKB_STATE_MODS_LOCKED),
+			xkb_state_serialize_layout(host.vk_state, XKB_STATE_LAYOUT_EFFECTIVE));
+	wl_display_flush(host.display);
+}
+
+/* uinput keyboard */
+
+/* Creates a kernel keyboard device the compositor reads like a physical one,
+ * where it offers no virtual keyboard (KWin). Needs write access to
+ * /dev/uinput. Unlike a virtual keyboard, compositors that keep one modifier
+ * state for all keyboards (KWin, Sway keyboard groups) combine its keys with
+ * physically held modifiers, so a held modifier cannot be released for the
+ * target. Not attempted again after a failure. */
+static bool uinput_ensure(void)
+{
+	if (host.uinput_fd >= 0)
+		return true;
+	if (host.uinput_failed)
+		return false;
+	host.uinput_failed = true;
+	int fd = open(UINPUT_PATH, O_WRONLY | O_CLOEXEC);
+	if (fd < 0) {
+		log_msg("uinput: cannot open " UINPUT_PATH ": %s", strerror(errno));
+		return false;
+	}
+	/* EV_REP is left out: compositors repeat keys themselves. */
+	bool ok = ioctl(fd, UI_SET_EVBIT, EV_KEY) == 0 && ioctl(fd, UI_SET_EVBIT, EV_SYN) == 0;
+	for (int code = KEY_ESC; ok && code < BTN_MISC; code++)
+		ok = ioctl(fd, UI_SET_KEYBIT, code) == 0;
+	struct uinput_setup setup = { .id = { .bustype = BUS_VIRTUAL, .version = 1 } };
+	snprintf(setup.name, sizeof(setup.name), "overlay-wayland-host keyboard");
+	ok = ok && ioctl(fd, UI_SET_PHYS, host.uinput_phys) == 0 &&
+	     ioctl(fd, UI_DEV_SETUP, &setup) == 0 && ioctl(fd, UI_DEV_CREATE) == 0;
+	if (!ok) {
+		log_msg("uinput: cannot create a keyboard: %s", strerror(errno));
+		close(fd);
+		return false;
+	}
+	host.uinput_fd = fd;
+	host.uinput_failed = false;
+	return true;
+}
+
+static void uinput_key(uint32_t code, bool pressed)
+{
+	if (code == 0 || code >= BTN_MISC) {
+		log_msg("vkey: key %u is not on the uinput keyboard", code);
+		return;
+	}
+	if (!uinput_ensure())
+		return;
+	struct input_event events[2] = {
+		{ .type = EV_KEY, .code = (uint16_t)code, .value = pressed },
+		{ .type = EV_SYN, .code = SYN_REPORT },
+	};
+	if (!write_all(host.uinput_fd, events, sizeof(events)))
+		log_msg("uinput: %s", strerror(errno));
+}
+
+static void cmd_vkey(char **argv, size_t argc)
+{
+	uint32_t code, state;
+	if (!parse_u32(argv[1], &code) || code >= KEY_CNT || !parse_u32(argv[2], &state) ||
+	    state > 1) {
+		log_msg("vkey: invalid arguments");
+		return;
+	}
+	if (host.vk_manager)
+		vk_key(code, state == 1);
+	else
+		uinput_key(code, state == 1);
+}
+
+/* Virtual pointer */
+
+static void vp_destroy_all(void)
+{
+	struct output *output;
+	wl_list_for_each(output, &host.outputs, link) {
+		if (output->vpointer)
+			zwlr_virtual_pointer_v1_destroy(output->vpointer);
+		output->vpointer = NULL;
+	}
+	if (host.vpointer)
+		zwlr_virtual_pointer_v1_destroy(host.vpointer);
+	host.vpointer = NULL;
+}
+
+/* The output containing the point, else the nearest one. */
+static struct output *output_at(double x, double y)
+{
+	struct output *output, *best = NULL;
+	double best_distance = 0;
+	wl_list_for_each(output, &host.outputs, link) {
+		struct rect r = output_logical(output);
+		if (!output->done || r.width <= 0 || r.height <= 0)
+			continue;
+		double right = (double)r.x + r.width, bottom = (double)r.y + r.height;
+		double dx = x < r.x ? r.x - x : x >= right ? x - right + 1 : 0;
+		double dy = y < r.y ? r.y - y : y >= bottom ? y - bottom + 1 : 0;
+		double distance = dx * dx + dy * dy;
+		if (!best || distance < best_distance) {
+			best = output;
+			best_distance = distance;
+		}
+	}
+	return best;
+}
+
+static void cmd_warp(char **argv, size_t argc)
+{
+	double x, y;
+	if (!parse_double(argv[1], &x) || !parse_double(argv[2], &y)) {
+		log_msg("warp: invalid position");
+		return;
+	}
+	if (!host.vp_manager) {
+		log_msg("warp: zwlr_virtual_pointer_manager_v1 is unavailable");
+		return;
+	}
+	if (!host.seat) {
+		log_msg("warp: no seat");
+		return;
+	}
+	struct zwlr_virtual_pointer_v1 *pointer;
+	struct rect extent = { 0 };
+	if (zwlr_virtual_pointer_manager_v1_get_version(host.vp_manager) >=
+	    ZWLR_VIRTUAL_POINTER_MANAGER_V1_CREATE_VIRTUAL_POINTER_WITH_OUTPUT_SINCE_VERSION) {
+		struct output *output = output_at(x, y);
+		if (!output) {
+			log_msg("warp: no output");
+			return;
+		}
+		if (!output->vpointer)
+			output->vpointer = zwlr_virtual_pointer_manager_v1_create_virtual_pointer_with_output(
+				host.vp_manager, host.seat, output->wl);
+		pointer = output->vpointer;
+		extent = output_logical(output);
+	} else {
+		/* Without an output the extent maps onto the whole layout. */
+		bool first = true;
+		int64_t right = 0, bottom = 0;
+		struct output *output;
+		wl_list_for_each(output, &host.outputs, link) {
+			struct rect r = output_logical(output);
+			if (!output->done || r.width <= 0 || r.height <= 0)
+				continue;
+			if (first || r.x < extent.x)
+				extent.x = r.x;
+			if (first || r.y < extent.y)
+				extent.y = r.y;
+			if (first || (int64_t)r.x + r.width > right)
+				right = (int64_t)r.x + r.width;
+			if (first || (int64_t)r.y + r.height > bottom)
+				bottom = (int64_t)r.y + r.height;
+			first = false;
+		}
+		if (first) {
+			log_msg("warp: no output");
+			return;
+		}
+		extent.width = (int32_t)(right - extent.x);
+		extent.height = (int32_t)(bottom - extent.y);
+		if (!host.vpointer)
+			host.vpointer = zwlr_virtual_pointer_manager_v1_create_virtual_pointer(
+				host.vp_manager, host.seat);
+		pointer = host.vpointer;
+	}
+	int64_t px = floor_i32(x + 0.5) - (int64_t)extent.x;
+	int64_t py = floor_i32(y + 0.5) - (int64_t)extent.y;
+	px = px < 0 ? 0 : px >= extent.width ? extent.width - 1 : px;
+	py = py < 0 ? 0 : py >= extent.height ? extent.height - 1 : py;
+	zwlr_virtual_pointer_v1_motion_absolute(pointer, now_ms(), (uint32_t)px, (uint32_t)py,
+						(uint32_t)extent.width, (uint32_t)extent.height);
+	zwlr_virtual_pointer_v1_frame(pointer);
+	wl_display_flush(host.display);
 }
 
 /* Commands */
@@ -3155,6 +3552,8 @@ static const struct command {
 	{ "clipboard-set", 2, 3, cmd_clipboard_set },
 	{ "clipboard-clear", 1, 1, cmd_clipboard_clear },
 	{ "evdev", 2, 2, cmd_evdev },
+	{ "vkey", 3, 3, cmd_vkey },
+	{ "warp", 3, 3, cmd_warp },
 	{ "quit", 1, 1, cmd_quit },
 };
 
@@ -3248,6 +3647,9 @@ static void emit_ready(void)
 	ev_bool("dataControl", host.dc_ext_global != 0 || host.dc_wlr_global != 0);
 	ev_bool("cursorShape", host.cursor_shape_manager != NULL);
 	ev_bool("viewporter", host.viewporter != NULL);
+	ev_bool("virtualKeyboard", host.vk_manager != NULL);
+	ev_bool("uinput", access(UINPUT_PATH, W_OK) == 0);
+	ev_bool("virtualPointer", host.vp_manager != NULL);
 	ev_end();
 }
 
@@ -3375,6 +3777,9 @@ int main(int argc, char **argv)
 	host.repeat_fd = -1;
 	host.evdev_inotify_fd = -1;
 	host.evdev_reported = -1;
+	host.uinput_fd = -1;
+	snprintf(host.uinput_phys, sizeof(host.uinput_phys), "overlay-wayland-host/%ld",
+		 (long)getpid());
 
 	host.xkb_context = xkb_context_new(XKB_CONTEXT_NO_FLAGS);
 	if (!host.xkb_context) {
@@ -3404,6 +3809,10 @@ int main(int argc, char **argv)
 	}
 	if (!host.compositor)
 		fatal("compositor has no wl_compositor");
+	/* The keymap follows the keyboard created in the second roundtrip, and
+	 * the virtual keyboard should start with it. */
+	if (host.keyboard && !host.keymap && wl_display_roundtrip(host.display) < 0)
+		display_failed();
 
 	emit_ready();
 	if (host.probe) {

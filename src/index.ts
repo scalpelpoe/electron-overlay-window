@@ -121,9 +121,9 @@ export const LAYER_SHELL_WEB_PREFERENCES: WebPreferences = {
 }
 
 /**
- * Input from the target without any X server, for apps using the layer-shell
- * backend. Each member returns null or 0 where the compositor or permissions
- * do not allow it.
+ * Input and pointer control for the target without any X server, for apps
+ * using the layer-shell backend. Each member returns null or false where the
+ * compositor or permissions do not allow it.
  */
 export const waylandNative = {
   /** Starts reading evdev (needs read access to /dev/input, usually the
@@ -136,6 +136,21 @@ export const waylandNative = {
   /** Number of evdev devices being read; 0 usually means no permission. */
   inputDevices (): number {
     return WaylandHost.get()?.evdevDevices ?? 0
+  },
+  /** Presses or releases an evdev key, delivered to the focused window.
+   *  Without a virtual keyboard (KWin) this needs write access to
+   *  /dev/uinput, and keys combine with physically held modifiers. */
+  key (code: number, pressed: boolean): boolean {
+    const host = WaylandHost.get()
+    if (!host?.features?.virtualKeyboard && !host?.features?.uinput) return false
+    host.virtualKey(code, pressed)
+    return true
+  },
+  warpPointer (point: { x: number; y: number }): boolean {
+    const host = WaylandHost.get()
+    if (!host?.features?.virtualPointer) return false
+    host.warpPointer(point.x, point.y)
+    return true
   }
 }
 
