@@ -63,8 +63,9 @@ app.whenReady().then(() => {
   and the wheel from evdev while the target has focus (the user needs read
   access to `/dev/input`), types with a virtual keyboard (or, where the
   compositor has none, a uinput keyboard, which needs write access to
-  `/dev/uinput`) and warps the pointer. `setLayerShortcutHandler` receives
-  keys typed into an overlay. evdev cannot keep a key from the target.
+  `/dev/uinput`), warps and finds the pointer, and captures screen regions.
+  `setLayerShortcutHandler` receives keys typed into an overlay. evdev cannot
+  keep a key from the target.
 - IME composition, tooltips and native context menus are unavailable in
   offscreen windows.
 

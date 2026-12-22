@@ -6,7 +6,7 @@ import { BrowserWindow, Rectangle, BrowserWindowConstructorOptions, WebPreferenc
 import { layerShellUsable, probeWaylandHost, WaylandHost } from './wayland/host'
 import { adoptLayerWindow, releaseLayerKeyboards } from './wayland/layer-window'
 import { FocusArbiter, ToplevelTracker, type TrackerEvent, x11BoundsToLogical } from './wayland/tracker'
-import { listenNativeInput, type NativeInputEvent } from './wayland/native-input'
+import { captureScreenRegion, listenNativeInput, type NativeInputEvent } from './wayland/native-input'
 const lib: AddonExports = require('node-gyp-build')(join(__dirname, '..'))
 
 export { layerShellUsable, probeWaylandHost, type HostFeatures, type WaylandOutput } from './wayland/host'
@@ -121,7 +121,7 @@ export const LAYER_SHELL_WEB_PREFERENCES: WebPreferences = {
 }
 
 /**
- * Input and pointer control for the target without any X server, for apps
+ * Input, pointer and capture for the target without any X server, for apps
  * using the layer-shell backend. Each member returns null or false where the
  * compositor or permissions do not allow it.
  */
@@ -151,6 +151,17 @@ export const waylandNative = {
     if (!host?.features?.virtualPointer) return false
     host.warpPointer(point.x, point.y)
     return true
+  },
+  probePointer (): Promise<{ x: number; y: number } | null> {
+    return WaylandHost.get()?.probePointer() ?? Promise.resolve(null)
+  },
+  canCapture (): boolean {
+    return !!WaylandHost.get()?.features?.screencopy
+  },
+  /** BGRA pixels of a logical screen rectangle, overlays included. */
+  capture (rect: Rectangle): Promise<{ width: number; height: number; data: Buffer } | null> {
+    const host = WaylandHost.get()
+    return host?.features?.screencopy ? captureScreenRegion(host, rect) : Promise.resolve(null)
   }
 }
 

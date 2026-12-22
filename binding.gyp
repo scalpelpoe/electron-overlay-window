@@ -88,6 +88,7 @@
             'src/lib/wayland/protocols/wlr-data-control-unstable-v1.xml',
             'src/lib/wayland/protocols/wlr-foreign-toplevel-management-unstable-v1.xml',
             'src/lib/wayland/protocols/wlr-layer-shell-unstable-v1.xml',
+            'src/lib/wayland/protocols/wlr-screencopy-unstable-v1.xml',
             'src/lib/wayland/protocols/wlr-virtual-pointer-unstable-v1.xml',
             'src/lib/wayland/protocols/xdg-output-unstable-v1.xml',
             'src/lib/wayland/protocols/xdg-shell.xml'
